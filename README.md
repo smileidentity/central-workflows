@@ -210,6 +210,11 @@ All seven V3 SDKs share one version number. `sdk-release-train.yml` releases onl
 
 The train never merges a major release. It judges this against each SDK's own last release, and records it in the PR, so the rest of a major batch stays manual after one SDK is tagged. Merge each major release PR yourself once it's approved, and the next hourly run pushes its tag. The train also tags any other release PR merged in the last 14 days whose version is newer than the SDK's last tag.
 
+Each SDK's release check refuses a major version unless a PR labelled `breaking` merged in that SDK since its last release. So when the shared version would be a new major for an SDK with no such PR, the train holds that SDK back and lists it in the alert issue below. The held SDK doesn't set the version for the others. This covers two cases:
+
+- A breaking change that is merged in some SDKs but not yet in others. The others release once their own `breaking` PR merges. If the first SDK has already released the major by then, their breaking PR catches them up to it, so they release at, say, v14.0.1, not v15.0.0.
+- A breaking change in one SDK only, such as a fix that applies to that SDK alone. The other SDKs stay held until each has a `breaking` PR of its own, so a person has to decide how they release.
+
 A new commit on an SDK's default branch makes the next daily run rebuild that SDK's release PR. That dismisses its approvals, and the batch waits for it.
 
 SDKs with different cadences can share a batch. For example, with `{"rust": "weekly"}`, Monday's run can put Go and Rust in one batch. Go's PR stays at that version on the following days, and the batch merges once Rust's PR is approved too.
@@ -220,7 +225,7 @@ Release PRs a person opens, such as one cut by hand, are left alone. They never 
 
 Breaking changes and anything else the train can't settle wait for a person, and the train says so:
 
-- While a release needs a person, the land job keeps one issue open here, titled "SDK release needs a person" and labelled `sdk-release-needs-a-person`. That covers a major release waiting to be merged, a release PR with failing checks, and a merge or tag the train couldn't do. Each hourly run rewrites the issue only when the list changes, and closes it once nothing is left. Waiting for an approval doesn't count.
+- While a release needs a person, the land job keeps one issue open here, titled "SDK release needs a person" and labelled `sdk-release-needs-a-person`. That covers a major release waiting to be merged, an SDK held back from a major release, a release PR with failing checks, and a merge or tag the train couldn't do. Each hourly run rewrites the issue only when the list changes, and closes it once nothing is left. Waiting for an approval doesn't count.
 - A failed run opens an issue labelled `red-lane:sdk-release-train` and `team:sdk`, through the scheduled run status workflow above. The next passing run closes it.
 - Both post to Slack when the `SDK_RELEASE_SLACK_WEBHOOK_URL` secret holds an incoming webhook: the "needs a person" issue when it opens and closes, the red-lane issue as described above.
 

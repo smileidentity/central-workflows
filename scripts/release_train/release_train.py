@@ -249,7 +249,8 @@ def plan(sdks, *, cadences, today, daily_run, manual, repos=""):
     sdks maps each repository to {"tags": [...], "changelog": text,
     "breaking_prs": [...], "open_versions": [...]}; open_versions are the
     versions of the train's open release PRs. A repository that couldn't be
-    read is missing. Returns {"version", "part", "units": [...], "skipped": {repo: reason}}.
+    read is missing. Returns {"version", "part", "units": [...], "skipped": {repo: reason},
+    "held": {repo: reason}}; held SDKs, also in skipped, need a person.
 
     While a batch is still landing, its version is the one to build on: an SDK
     whose PR in it is still open is planned at that version again, so a merge
@@ -289,19 +290,41 @@ def plan(sdks, *, cadences, today, daily_run, manual, repos=""):
             needs.append(landing)
         else:
             own_base = mine if mine and landing and parse_version(mine) >= parse_version(landing) else base
-            needs.append(bump(own_base, part))
+            # Another SDK already released a new major, so any version after it is a
+            # major for this one: its breaking PR catches it up rather than adding another.
+            catch_up = part == "major" and is_major_for(own_base, mine)
+            needs.append(bump(own_base, needed_part(notes, []) if catch_up else part))
         parts.append(part)
         units.append({"repo": repo, "part": part, "current": mine, "breaking_prs": info["breaking_prs"]})
+    held = {}
+    version = shared_version(needs, landing)
+    # Each SDK's release check refuses a major with no breaking PR of its own, so
+    # an SDK the shared version would take to a new major without one waits. It
+    # also can't hold the version up for the others: work it out again without it.
+    for u in list(units):
+        if version and is_major_for(version, u["current"]) and not u["breaking_prs"]:
+            held[u["repo"]] = (f"v{version} would be a major release for it, but no PR labelled "
+                               f"{BREAKING_LABEL} has merged since v{u['current']}")
+            i = units.index(u)
+            del units[i], needs[i], parts[i]
+    if held:
+        version = shared_version(needs, landing)
+    skipped.update(held)
     if not units:
-        return {"version": "", "part": "", "units": [], "skipped": skipped}
-    part = highest_part(parts)
-    version = max(needs, key=parse_version)
-    # Join the landing batch when its version covers what every SDK here needs.
-    if landing and parse_version(landing) >= parse_version(version):
-        version = landing
+        return {"version": "", "part": "", "units": [], "skipped": skipped, "held": held}
     for u in units:
         u["version"] = version
-    return {"version": version, "part": part, "units": units, "skipped": skipped}
+    return {"version": version, "part": highest_part(parts), "units": units, "skipped": skipped, "held": held}
+
+
+def shared_version(needs, landing):
+    """The highest version any SDK needs, or the landing batch's when that covers them all."""
+    if not needs:
+        return ""
+    version = max(needs, key=parse_version)
+    if landing and parse_version(landing) >= parse_version(version):
+        version = landing
+    return version
 
 
 def landing_version(sdks):
@@ -791,6 +814,9 @@ def attention_items(report):
     for repo, why in report.get("waiting", {}).items():
         if any("checks are failure" in w for w in why) and not report.get("major"):
             items.append(f"{urls[repo]}: its checks are failing, so the v{version} batch can't merge.")
+    for repo, why in report.get("held", {}).items():
+        items.append(f"{short(repo)}: its unreleased changes are held, because {why}. Merge its breaking PR, "
+                     "or decide how this SDK should release.")
     for repo in report.get("merge_failed", []):
         items.append(f"{urls[repo]}: the train couldn't merge it. See the run log.")
     for repo, errors in report.get("tag_failed", {}).items():
@@ -884,7 +910,31 @@ def land(token, now, bot, repos=None):
             tags[repo] = pushed
     report["tags"] = tags
     report["tag_failed"] = tag_failed
+    report["held"] = release_holds(token, now, bot, repos)
     return report
+
+
+def release_holds(token, now, bot, repos):
+    """SDKs whose changes can't release until they have a breaking PR, with the reason.
+
+    Plans every SDK as a manual run would, so a hold shows whatever the cadence.
+    """
+    sdks = {}
+    for repo in repos:
+        try:
+            sdks[repo] = fetch_sdk(repo, token, bot)
+        except TrainError as e:
+            print(f"::warning::Could not read {repo} to check for held releases: {e}")
+    if not sdks:
+        return {}
+    cadences = {repo: "manual" for repo in SDK_REPOS}
+    try:
+        result = plan(sdks, cadences=cadences, today=now.date(), daily_run=False, manual=True,
+                      repos=",".join(sdks))
+    except TrainError as e:
+        print(f"::warning::Could not check for held releases: {e}")
+        return {}
+    return result["held"]
 
 
 # ---------------------------------------------------------------------------

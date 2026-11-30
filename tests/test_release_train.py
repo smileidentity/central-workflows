@@ -185,12 +185,12 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(self.plan(sdks)["version"], "13.3.0")
 
     def test_an_overtaken_open_pr_never_plans_below_a_release(self):
-        # Go's weekly 13.2.0 PR is still open, but JS has since released 14.0.0.
+        # Go's weekly 13.2.0 PR is still open, but JS has since released 13.3.0.
         sdks = {repo: sdk("13.1.0", "Fixed") for repo in t.SDK_REPOS}
         sdks["smileid-sdk-go"] = sdk("13.1.0", "Fixed", open_versions=["13.2.0"])
-        sdks["smileid-sdk-js"] = sdk("14.0.0")
+        sdks["smileid-sdk-js"] = sdk("13.3.0")
         result = self.plan(sdks)
-        self.assertEqual(result["version"], "14.0.1")
+        self.assertEqual(result["version"], "13.3.1")
         self.assertIn("smileid-sdk-go", [u["repo"] for u in result["units"]])
 
     def test_an_sdk_that_released_the_batch_moves_it_on(self):
@@ -201,7 +201,54 @@ class PlanTest(unittest.TestCase):
         sdks["smileid-sdk-js"] = sdk("13.2.0", "Added", open_versions=["13.3.0"])
         result = self.plan(sdks)
         self.assertEqual(result["version"], "14.0.0")
-        self.assertEqual([u["repo"] for u in result["units"]], ["smileid-sdk-go", "smileid-sdk-js"])
+        # JS has no breaking PR, so v14.0.0 would fail its release check: it waits for a person.
+        self.assertEqual([u["repo"] for u in result["units"]], ["smileid-sdk-go"])
+        self.assertIn("smileid-sdk-js", result["held"])
+
+    def test_an_sdk_with_no_breaking_pr_is_held_out_of_a_major(self):
+        # Python's breaking PR has merged; Java's hasn't yet, and Ruby has only a fix.
+        breaking = [{"number": 9, "title": "x", "url": "u"}]
+        sdks = {repo: sdk("13.2.0") for repo in t.SDK_REPOS}
+        sdks["smileid-sdk-python"] = sdk("13.2.0", "Changed", breaking=breaking)
+        sdks["smileid-sdk-java"] = sdk("13.2.0", "Added")
+        sdks["smileid-sdk-ruby"] = sdk("13.2.0", "Fixed")
+        result = self.plan(sdks)
+        self.assertEqual(result["version"], "14.0.0")
+        self.assertEqual([u["repo"] for u in result["units"]], ["smileid-sdk-python"])
+        self.assertEqual(sorted(result["held"]), ["smileid-sdk-java", "smileid-sdk-ruby"])
+        self.assertEqual(result["skipped"]["smileid-sdk-ruby"],
+                         "v14.0.0 would be a major release for it, but no PR labelled breaking has merged since v13.2.0")
+
+    def test_a_held_sdk_doesnt_set_the_version(self):
+        # Python released 14.0.0 alone. Go has since released 14.0.0 too; Ruby is still on 13.2.0.
+        sdks = {repo: sdk("13.2.0") for repo in t.SDK_REPOS}
+        sdks["smileid-sdk-python"] = sdk("14.0.0")
+        sdks["smileid-sdk-go"] = sdk("14.0.0", "Fixed")
+        sdks["smileid-sdk-ruby"] = sdk("13.2.0", "Added")
+        result = self.plan(sdks)
+        self.assertEqual(result["version"], "14.0.1")
+        self.assertEqual([u["repo"] for u in result["units"]], ["smileid-sdk-go"])
+        self.assertEqual(list(result["held"]), ["smileid-sdk-ruby"])
+
+    def test_only_held_sdks_means_nothing_to_release(self):
+        sdks = {repo: sdk("13.2.0") for repo in t.SDK_REPOS}
+        sdks["smileid-sdk-python"] = sdk("14.0.0")
+        sdks["smileid-sdk-ruby"] = sdk("13.2.0", "Fixed")
+        result = self.plan(sdks)
+        self.assertEqual((result["version"], result["units"]), ("", []))
+        self.assertEqual(list(result["held"]), ["smileid-sdk-ruby"])
+
+    def test_a_late_breaking_pr_catches_up_to_the_released_major(self):
+        # Python released 14.0.0; Java's breaking PR merged after it. Java needs 14.x, not 15.0.0.
+        breaking = [{"number": 9, "title": "x", "url": "u"}]
+        sdks = {repo: sdk("13.2.0") for repo in t.SDK_REPOS}
+        sdks["smileid-sdk-python"] = sdk("14.0.0")
+        sdks["smileid-sdk-java"] = sdk("13.2.0", "Changed", breaking=breaking)
+        result = self.plan(sdks)
+        self.assertEqual(result["version"], "14.0.1")
+        self.assertEqual(result["held"], {})
+        sdks["smileid-sdk-java"] = sdk("13.2.0", "Added", "Changed", breaking=breaking)
+        self.assertEqual(self.plan(sdks)["version"], "14.1.0")
 
     def test_an_untagged_sdk_joins_the_landing_batch(self):
         sdks = {repo: sdk("13.2.0") for repo in t.SDK_REPOS}
@@ -364,6 +411,7 @@ class LandTest(unittest.TestCase):
 
         with mock.patch.object(t, "gh", fake_gh), \
                 mock.patch.object(t, "run", lambda cmd, **kw: "sha\trefs/tags/v13.2.0\n"), \
+                mock.patch.object(t, "release_holds", lambda *a: {}), \
                 mock.patch("builtins.print"):
             report = t.land("tok", NOW, BOT)
         self.assertEqual(report["version"], "13.3.0")
@@ -763,6 +811,29 @@ class AttentionTest(unittest.TestCase):
         self.assertEqual(len(items), 2)
         self.assertIn("couldn't merge it", items[0])
         self.assertTrue(items[1].startswith("rust: couldn't push"))
+
+    def test_held_sdk_needs_a_person(self):
+        report = {"version": None, "merged": [], "waiting": {},
+                  "held": {"smileid-sdk-ruby": "v14.0.0 would be a major release for it"}}
+        (item,) = t.attention_items(report)
+        self.assertTrue(item.startswith("ruby: its unreleased changes are held, because v14.0.0 would be"))
+
+    def test_release_holds_plans_every_sdk_whatever_the_cadence(self):
+        sdks = {repo: sdk("13.2.0") for repo in t.SDK_REPOS}
+        sdks["smileid-sdk-python"] = sdk("14.0.0")
+        sdks["smileid-sdk-rust"] = sdk("13.2.0", "Fixed")
+
+        def fake_fetch(repo, token, bot):
+            if repo == "smileid-sdk-go":
+                raise t.TrainError("boom")
+            return sdks[repo]
+
+        with mock.patch.object(t, "fetch_sdk", fake_fetch), mock.patch("builtins.print"):
+            held = t.release_holds("tok", NOW, BOT, list(t.SDK_REPOS))
+        self.assertEqual(list(held), ["smileid-sdk-rust"])
+        with mock.patch.object(t, "fetch_sdk", mock.Mock(side_effect=t.TrainError("down"))), \
+                mock.patch("builtins.print"):
+            self.assertEqual(t.release_holds("tok", NOW, BOT, list(t.SDK_REPOS)), {})
 
     def test_nothing_to_report(self):
         self.assertEqual(t.attention_items({"version": None, "merged": [], "waiting": {}}), [])
