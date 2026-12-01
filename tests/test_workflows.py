@@ -18,7 +18,7 @@ def schedules(text):
 
 
 class SpecSyncCronTest(unittest.TestCase):
-    """The daily cron is written in three places, because concurrency expressions can't read env."""
+    """The daily cron is written in four places, because concurrency and job-level if expressions can't read env."""
 
     def test_daily_cron_is_the_same_everywhere(self):
         daily, hourly = schedules(SPEC_SYNC)
@@ -27,6 +27,8 @@ class SpecSyncCronTest(unittest.TestCase):
         self.assertNotEqual(hourly, daily)
         (group,) = re.findall(r"^concurrency:\n\s+group: (.+)$", SPEC_SYNC, re.MULTILINE)
         self.assertEqual(CRON_LITERAL.findall(group), [daily])
+        (report_if,) = re.findall(r"^  report:\n(?:    .*\n)*?    if: (.+)$", SPEC_SYNC, re.MULTILINE)
+        self.assertEqual(CRON_LITERAL.findall(report_if), [daily])
 
     def test_no_other_cron_literals(self):
         # Any cron written into an expression must be one of the schedules.

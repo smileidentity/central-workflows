@@ -1733,7 +1733,7 @@ def promote_prs(repos, token, latest_api_tag=None, *, bot):
                     draft = False
             prs.append({"number": pr["number"], "url": pr["url"], "draft": draft, "checks": checks,
                         "branch": pr.get("headRefName", ""), "spec_tag": marker.get("spec_tag", ""),
-                        "behind": behind, "refresh_problem": problem})
+                        "behind": behind, "refresh_problem": problem, "gaps": not marker.get("ready_ok")})
         found[repo] = sorted(prs, key=lambda p: p["number"])
     return found
 
@@ -1833,6 +1833,115 @@ def write_status_issue(repo_full, token, body, issue, body_file):
     if code != 0:
         print(f"::warning::Could not pin the status issue: {err.strip()[:200]}")
     return int(number)
+
+
+# ---------------------------------------------------------------------------
+# Alerts: one issue in this repository while spec sync needs a person, and a
+# Slack message when it opens or closes. The release train does the same.
+
+
+ATTENTION_LABEL = "sdk-spec-sync-needs-a-person"
+ATTENTION_TITLE = "SDK spec sync needs a person"
+
+
+def attention_items(prs):
+    """What only a person can fix, and whether every repository could be read.
+
+    Each item is an open PR, so it clears once a person refreshes, finishes,
+    merges or closes that PR. A repository that couldn't be read is unknown,
+    not fixed, so the caller must not close the issue on its account.
+    """
+    items = []
+    for repo in ALL_REPOS:
+        for pr in prs.get(repo) or []:
+            if pr.get("refresh_problem"):
+                items.append(f"{pr['url']}: it is behind the spec and can't be refreshed automatically, because "
+                             f"{pr['refresh_problem']}. Refresh it by hand.")
+            elif pr.get("gaps") and not pr.get("behind"):
+                items.append(f"{pr['url']}: it has gaps Claude couldn't fill. Finish it by hand.")
+    return items, all(prs.get(repo) is not None for repo in ALL_REPOS)
+
+
+def gave_up_ports(state_dir, run_url):
+    """Ports this run gave up on, so only the run that gave up reports them.
+
+    Re-running that run's status job reports them again.
+    """
+    records, _ = load_ports(state_dir)
+    found = []
+    for record in records.values():
+        for repo, entry in sorted((record.get("gave_up") or {}).items()):
+            if isinstance(entry, dict) and entry.get("by") == run_url:
+                source = record["source"]
+                found.append(f"{source.get('url') or port_url(source['repo'], source['number'])} could not be "
+                             f"ported to `{repo}` after {MAX_PORT_ATTEMPTS} runs. Port it by hand.")
+    return found
+
+
+def render_attention(items, run_url):
+    return "\n".join([
+        ("Spec sync has found something only a person can fix. The workflow rewrites this issue each hour "
+         "and closes it once nothing is left."),
+        "",
+        *[f"- {item}" for item in items],
+        "",
+        f"Last checked by {run_url}.",
+    ]) + "\n"
+
+
+def post_slack(webhook, text):
+    """Post to a Slack incoming webhook. A failure is a warning, never an error.
+
+    Copied from release_train.py, with Slack's markup characters escaped as
+    scheduled-run-status.yml does. The webhook is never printed.
+    """
+    if not webhook:
+        return
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    try:
+        request = urllib.request.Request(webhook, data=json.dumps({"text": text}).encode(),
+                                         headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=20):
+            pass
+    except Exception as e:  # noqa: BLE001 - Slack must never fail the run
+        print(f"::warning::Could not post to Slack: {type(e).__name__}")
+
+
+def sync_attention_issue(repo_full, token, items, run_url, webhook="", can_close=True):
+    """Open, rewrite or close the issue. Slack hears only when it opens or closes.
+
+    Adapted from release_train.py. It ignores an issue with another title, and
+    closes any duplicate that two overlapping runs opened.
+    """
+    found = json.loads(gh(["issue", "list", "--repo", repo_full, "--label", ATTENTION_LABEL, "--state", "open",
+                           "--json", "number,url,title,body", "--limit", "5"], token) or "[]")
+    found = sorted((i for i in found if i.get("title") == ATTENTION_TITLE), key=lambda i: i["number"])
+    issue = found[0] if found else None
+    for extra in found[1:]:
+        gh(["issue", "close", str(extra["number"]), "--repo", repo_full, "--comment",
+            f"Duplicate of #{issue['number']}."], token)
+    if not items and not can_close:
+        return "unknown"
+    if items:
+        body = render_attention(items, run_url)
+        if issue:
+            # Only the run link changed: leave the issue alone so watchers aren't notified.
+            if issue.get("body", "").split("Last checked by")[0] != body.split("Last checked by")[0]:
+                gh(["issue", "edit", str(issue["number"]), "--repo", repo_full, "--body", body], token)
+            return "open"
+        gh(["label", "create", ATTENTION_LABEL, "--repo", repo_full, "--force", "--color", "d93f0b",
+            "--description", "SDK spec sync needs a person"], token)
+        url = gh(["issue", "create", "--repo", repo_full, "--title", ATTENTION_TITLE, "--label", ATTENTION_LABEL,
+                  "--body", body], token).strip()
+        print(f"::warning::SDK spec sync needs a person: {url}")
+        post_slack(webhook, f"SDK spec sync needs a person: {url}\n" + "\n".join(f"- {i}" for i in items))
+        return "opened"
+    if issue:
+        gh(["issue", "close", str(issue["number"]), "--repo", repo_full, "--comment",
+            f"Nothing needs a person any more, as of {run_url}."], token)
+        post_slack(webhook, f"Resolved: {issue['url']}")
+        return "closed"
+    return "none"
 
 
 # ---------------------------------------------------------------------------
@@ -2432,6 +2541,18 @@ def main(argv=None):
                                        synced={r["tag"]: len(processed_repos(r) & set(ALL_REPOS)) for r in pending})
             number = write_status_issue(repo_full, issue_token, body, issue, args.body_file)
             print(f"Updated status issue #{number}")
+            webhook = os.environ.get("SLACK_WEBHOOK_URL", "")
+            # The finish job has already warned about these in the run log.
+            given_up = gave_up_ports(args.state_dir, args.run_url)
+            if given_up:
+                post_slack(webhook, "Parity port needs a person:\n" + "\n".join(f"- {line}" for line in given_up))
+            items, complete = attention_items(prs)
+            # The status issue is already written, so an alert failure is only a warning.
+            try:
+                state = sync_attention_issue(repo_full, issue_token, items, args.run_url, webhook, complete)
+                print(f"Needs a person: {state}")
+            except SpecSyncError as e:
+                print(f"::warning::Could not update the \"{ATTENTION_TITLE}\" issue: {e}")
     except SpecSyncError as error:
         print(f"::error::{error}")
         return 1

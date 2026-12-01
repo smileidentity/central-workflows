@@ -2102,5 +2102,174 @@ class PortPrepareAndPublishTest(RepoHarness, unittest.TestCase):
         self.assertEqual(branches.split(), ["main"])
 
 
+
+class AttentionTest(unittest.TestCase):
+    def sync(self, items, open_issues, can_close=True):
+        calls, posts = [], []
+
+        def fake(args, token, check=True, **kwargs):
+            calls.append(args)
+            if args[:2] == ["issue", "list"]:
+                return json.dumps(open_issues)
+            if args[:2] == ["issue", "create"]:
+                return "https://github.com/o/r/issues/9\n"
+            return ""
+
+        with mock.patch.object(s, "gh", fake), mock.patch.object(s, "post_slack", lambda w, text: posts.append(text)), \
+                mock.patch("builtins.print"):
+            result = s.sync_attention_issue("o/r", "tok", items, RUN, "hook", can_close)
+        return result, calls, posts
+
+    def issue(self, body="x", title=None, number=9):
+        return {"number": number, "url": f"u{number}", "title": title or s.ATTENTION_TITLE, "body": body}
+
+    def test_lists_prs_a_person_must_refresh_or_finish(self):
+        prs = {"smileid-sdk-go": [
+            {"url": "stuck", "refresh_problem": "it has commits from a person", "gaps": False},
+            {"url": "gappy", "refresh_problem": None, "gaps": True, "behind": False},
+            {"url": "waiting", "refresh_problem": None, "gaps": True, "behind": True},
+            {"url": "fine", "refresh_problem": None, "gaps": False}]}
+        items, complete = s.attention_items({**{r: [] for r in s.ALL_REPOS}, **prs})
+        self.assertTrue(complete)
+        self.assertEqual(len(items), 2)
+        self.assertTrue(items[0].startswith("stuck:") and "it has commits from a person" in items[0])
+        self.assertEqual(items[1], "gappy: it has gaps Claude couldn't fill. Finish it by hand.")
+
+    def test_an_unreadable_repository_is_not_complete(self):
+        items, complete = s.attention_items({**{r: [] for r in s.ALL_REPOS}, "smileid-sdk-java": None})
+        self.assertEqual((items, complete), ([], False))
+
+    def test_opens_once_and_posts_to_slack(self):
+        result, calls, posts = self.sync(["a"], [])
+        self.assertEqual(result, "opened")
+        self.assertIn(["issue", "create"], [c[:2] for c in calls])
+        self.assertEqual(len(posts), 1)
+        self.assertIn("issues/9", posts[0])
+
+    def test_ignores_an_issue_with_another_title(self):
+        self.assertEqual(self.sync(["a"], [self.issue(title="made by hand")])[0], "opened")
+
+    def test_closes_duplicates(self):
+        same = s.render_attention(["a"], RUN)
+        result, calls, posts = self.sync(["a"], [self.issue(same, number=12), self.issue(same, number=9)])
+        self.assertEqual((result, posts), ("open", []))
+        self.assertIn(["issue", "close", "12", "--repo", "o/r", "--comment", "Duplicate of #9."], calls)
+
+    def test_rewrites_only_when_the_items_change(self):
+        same = s.render_attention(["a"], "https://example.com/older-run")
+        result, calls, posts = self.sync(["a"], [self.issue(same)])
+        self.assertEqual((result, posts), ("open", []))
+        self.assertNotIn(["issue", "edit"], [c[:2] for c in calls])
+        result, calls, posts = self.sync(["a", "b"], [self.issue(same)])
+        self.assertIn(["issue", "edit"], [c[:2] for c in calls])
+        self.assertEqual(posts, [])
+
+    def test_closes_when_resolved(self):
+        result, calls, posts = self.sync([], [self.issue()])
+        self.assertEqual(result, "closed")
+        self.assertIn(["issue", "close"], [c[:2] for c in calls])
+        self.assertEqual(posts, ["Resolved: u9"])
+
+    def test_stays_open_when_a_repository_could_not_be_read(self):
+        result, calls, posts = self.sync([], [self.issue()], can_close=False)
+        self.assertEqual((result, posts), ("unknown", []))
+        self.assertNotIn(["issue", "close"], [c[:2] for c in calls])
+
+    def test_quiet_when_nothing_is_wrong(self):
+        self.assertEqual(self.sync([], [])[0], "none")
+
+    def test_slack_escapes_markup(self):
+        sent = []
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(request, timeout):
+            sent.append(json.loads(request.data)["text"])
+            return Response()
+
+        with mock.patch.object(s.urllib.request, "urlopen", fake_urlopen):
+            s.post_slack("https://hooks.example.com/x", "<!channel> a & b")
+        self.assertEqual(sent, ["&lt;!channel&gt; a &amp; b"])
+
+    def test_slack_failure_is_a_warning_without_the_webhook(self):
+        hook = "https://hooks.slack.com/services/T0/B0/secret"
+        error = s.urllib.error.HTTPError(hook, 500, "boom", {}, None)
+        with mock.patch.object(s.urllib.request, "urlopen", side_effect=error), mock.patch("builtins.print") as out:
+            s.post_slack(hook, "hi")
+        printed = " ".join(str(c.args[0]) for c in out.call_args_list)
+        self.assertTrue(printed.startswith("::warning::Could not post to Slack"))
+        self.assertNotIn("secret", printed)
+        with mock.patch.object(s.urllib.request, "urlopen") as urlopen:
+            s.post_slack("", "skipped")
+        urlopen.assert_not_called()
+
+    def test_reports_only_ports_this_run_gave_up_on(self):
+        state = tempfile.mkdtemp()
+        folder = Path(state) / "state" / s.PORT_STATE
+        folder.mkdir(parents=True)
+        source = {"repo": "smileid-sdk-go", "number": 5, "url": "https://github.com/smileidentity/smileid-sdk-go/pull/5"}
+        (folder / "a.json").write_text(json.dumps({"source": source, "gave_up": {
+            "smileid-sdk-php": {"at": NOW, "by": RUN}, "smileid-sdk-java": {"at": NOW, "by": "an older run"}}}))
+        (folder / "b.json").write_text(json.dumps({"source": {**source, "number": 6, "url": ""}, "done": {}}))
+        found = s.gave_up_ports(state, RUN)
+        self.assertEqual(found, [("https://github.com/smileidentity/smileid-sdk-go/pull/5 could not be ported to "
+                                  f"`smileid-sdk-php` after {s.MAX_PORT_ATTEMPTS} runs. Port it by hand.")])
+        self.assertEqual(s.gave_up_ports(tempfile.mkdtemp(), RUN), [])
+
+    def run_status(self, fail_issue_create=False):
+        state = tempfile.mkdtemp()
+        folder = Path(state) / "state" / s.PORT_STATE
+        folder.mkdir(parents=True)
+        (folder / "a.json").write_text(json.dumps({"source": {"repo": "smileid-sdk-go", "number": 5, "url": "src"},
+                                                   "gave_up": {"smileid-sdk-php": {"at": NOW, "by": RUN}}}))
+        results = Path(state) / "results"
+        results.mkdir()
+        calls, posts = [], []
+        gappy = {"number": 3, "url": "gappy-pr", "title": "t", "isDraft": True, "headRefName": "spec-sync/rolling",
+                 "body": s.write_marker(s.PR_MARKER, {"spec_tag": "", "ready_ok": False}), "statusCheckRollup": [],
+                 "isCrossRepository": False, "changedFiles": 1, "author": BOT_AUTHOR}
+
+        def fake_gh(args, token, check=True, **kwargs):
+            calls.append(args)
+            if args[:2] == ["issue", "create"]:
+                if fail_issue_create and s.ATTENTION_TITLE in args:
+                    raise s.SpecSyncError("gh failed")
+                return "https://github.com/o/r/issues/12\n"
+            if args[:2] == ["issue", "pin"]:
+                return (0, "", "")
+            if args[:2] == ["pr", "list"]:
+                return json.dumps([gappy] if "smileid-sdk-go" in args[3] and s.LABEL in args else [])
+            return "[]" if args[:2] == ["issue", "list"] else ""
+
+        env = {"APP_TOKEN": "app", "BOT": BOT, "ISSUE_TOKEN": "issue", "GITHUB_REPOSITORY": "o/r",
+               "SLACK_WEBHOOK_URL": "hook"}
+        with mock.patch.object(s, "gh", fake_gh), mock.patch.dict(os.environ, env), \
+                mock.patch.object(s, "post_slack", lambda w, text: posts.append((w, text))), mock.patch("builtins.print"):
+            code = s.main(["status", "--state-dir", state, "--results-dir", str(results), "--run-url", RUN,
+                           "--body-file", str(Path(state) / "b.md")])
+        return code, calls, posts
+
+    def test_status_command_alerts(self):
+        code, calls, posts = self.run_status()
+        self.assertEqual(code, 0)
+        created = [c for c in calls if c[:2] == ["issue", "create"] and s.ATTENTION_TITLE in c]
+        self.assertEqual(len(created), 1)
+        self.assertIn("gappy-pr: it has gaps", created[0][created[0].index("--body") + 1])
+        self.assertEqual([w for w, _ in posts], ["hook", "hook"])
+        self.assertIn("src could not be ported to `smileid-sdk-php`", posts[0][1])
+        self.assertIn("issues/12", posts[1][1])
+
+    def test_status_command_survives_an_alert_failure(self):
+        code, calls, posts = self.run_status(fail_issue_create=True)
+        self.assertEqual(code, 0)
+        self.assertTrue(any(c[:2] == ["issue", "create"] and s.STATUS_TITLE in c for c in calls))
+        self.assertEqual(len(posts), 1)
+        self.assertIn("could not be ported", posts[0][1])
+
 if __name__ == "__main__":
     unittest.main()

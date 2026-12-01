@@ -20,7 +20,7 @@ name: SDK release train
 # release PR, or a merge or tag the train couldn't do), the land job keeps one
 # "SDK release needs a person" issue open here. A failed run opens a red-lane
 # issue through scheduled-run-status.yml. Both post to Slack when
-# SDK_RELEASE_SLACK_WEBHOOK_URL is set.
+# SDK_ALERTS_SLACK_WEBHOOK_URL is set.
 on:
   schedule:
     - cron: '0 7 * * *' # daily: open or update release PRs; keep in step with PLAN_CRON
@@ -296,7 +296,7 @@ jobs:
           ISSUE_TOKEN: ${{ github.token }}
           # Only release PRs this bot opened are merged or tagged.
           RELEASE_TRAIN_BOT: ${{ steps.write-token.outputs.app-slug }}[bot]
-          SLACK_WEBHOOK_URL: ${{ secrets.SDK_RELEASE_SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SDK_ALERTS_SLACK_WEBHOOK_URL }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python3 scripts/release_train/release_train.py land
 
@@ -312,4 +312,4 @@ jobs:
       failed: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
       team: team:sdk
     secrets:
-      slack-webhook-url: ${{ secrets.SDK_RELEASE_SLACK_WEBHOOK_URL }}
+      slack-webhook-url: ${{ secrets.SDK_ALERTS_SLACK_WEBHOOK_URL }}
