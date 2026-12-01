@@ -8,6 +8,14 @@ name: SDK spec sync
 # in place, never commented on. Each daily run also refreshes any open
 # spec-sync PR written against an older spec than the newest api-reference tag.
 #
+# Each daily run also ports SDK changes. It looks for PRs merged in each V3 SDK
+# since its last look, skipping spec-sync, parity-port, release, parity:skip and
+# dependency PRs, PRs a bot opened, and PRs that change no library source. For
+# up to three such PRs a run, Claude makes the same change in each other SDK, in
+# a parity-port/<sdk>-<number> PR labelled parity-port (and breaking, if the
+# source was). Ports are jobs in this workflow, so they never run at the same
+# time as another sync. A manual run with no inputs ports too.
+#
 # A manual run with backfill ticked syncs no spec change. Instead, each SDK gets
 # one PR (spec-sync/backfill) adding every operation and response header its
 # spec-coverage.json leaves out or marks unsupported, and the run summary shows
@@ -78,6 +86,7 @@ jobs:
       settled: ${{ steps.plan.outputs.settled }}
       matrix: ${{ steps.plan.outputs.matrix }}
       repos: ${{ steps.plan.outputs.repos }}
+      ports: ${{ steps.plan.outputs.ports }}
     steps:
       - id: secrets
         name: Check the secrets and variables are set
@@ -114,8 +123,9 @@ jobs:
           persist-credentials: false
 
       # Read-only, to find open spec-sync PRs that are behind the spec so this run
-      # refreshes them, and for a backfill run to read each SDK's spec-coverage.json.
-      # Without it the plan carries on and refreshes none; a backfill run stops.
+      # refreshes them, to find merged PRs to port, and for a backfill run to read
+      # each SDK's spec-coverage.json. Without it the plan carries on and refreshes
+      # and ports none; a backfill run stops.
       - id: open-prs-token
         if: steps.secrets.outputs.configured == 'true' && (github.event_name != 'schedule' || github.event.schedule == env.SYNC_CRON)
         continue-on-error: true
@@ -243,6 +253,19 @@ jobs:
           permission-pull-requests: read
           # Don't revoke the token: it expires after an hour.
           skip-token-revoke: true
+      # Read-only, for a port: the source PR's description and diff, and its SDK as merged.
+      - id: source-token
+        if: matrix.kind == 'port'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.SPEC_SYNC_READER_CLIENT_ID }}
+          private-key: ${{ secrets.SPEC_SYNC_READER_PRIVATE_KEY }}
+          owner: smileidentity
+          repositories: ${{ matrix.source_repo }}
+          permission-contents: read
+          permission-pull-requests: read
+          # Don't revoke the token: it expires after an hour.
+          skip-token-revoke: true
       - id: fixtures-token
         if: matrix.repo != 'smileid-sdk-fixtures'
         continue-on-error: true
@@ -362,9 +385,11 @@ jobs:
           UNIT: ${{ toJSON(matrix) }}
           REPO_TOKEN: ${{ steps.repo-token.outputs.token }}
           READ_TOKEN: ${{ steps.lambda-token.outputs.token }}
+          SOURCE_TOKEN: ${{ steps.source-token.outputs.token }}
         run: |
           python3 "$TOOLS/scripts/spec_sync/spec_sync.py" prepare --unit "$UNIT" --workdir "$GITHUB_WORKSPACE" \
-            --ctx "$CTX" --state-dir "$STATE" --template "$TOOLS/scripts/spec_sync/prompt.md"
+            --ctx "$CTX" --state-dir "$STATE" --template "$TOOLS/scripts/spec_sync/prompt.md" \
+            --port-template "$TOOLS/scripts/spec_sync/port-prompt.md"
 
       # Claude has reported finding no merge base with the default branch and no
       # release tags. Record what the checkout holds before and after Claude, so
@@ -657,18 +682,19 @@ jobs:
         with:
           pattern: spec-sync-result-*
           path: ${{ runner.temp }}/results
-      - name: Mark the synced lambda releases as processed
+      - name: Mark the synced lambda releases and the ported changes as processed
         env:
           GH_TOKEN: ${{ github.token }}
           MATRIX: ${{ needs.plan.outputs.matrix }}
           SETTLED: ${{ needs.plan.outputs.settled }}
+          PORTS: ${{ needs.plan.outputs.ports || '{}' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           tools="$GITHUB_WORKSPACE/scripts/spec_sync"
           mkdir -p "$RUNNER_TEMP/results"
-          bash "$tools/commit-state.sh" "Mark the lambda releases synced by $RUN_URL" -- \
+          bash "$tools/commit-state.sh" "Mark the lambda releases synced and the changes ported by $RUN_URL" -- \
             python3 "$tools/spec_sync.py" mark-processed --state-dir . --matrix "$MATRIX" --settled "$SETTLED" \
-            --results-dir "$RUNNER_TEMP/results" --run-url "$RUN_URL"
+            --ports "$PORTS" --results-dir "$RUNNER_TEMP/results" --run-url "$RUN_URL"
 
   status:
     needs: [plan, sync, publish, finish]
