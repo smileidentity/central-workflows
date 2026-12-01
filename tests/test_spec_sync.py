@@ -943,7 +943,7 @@ class StatusTest(unittest.TestCase):
             found = s.promote_prs(["smileid-sdk-go", "smileid-sdk-js"], "t", bot=BOT)
         self.assertIsNone(found["smileid-sdk-go"])
         self.assertEqual([p["number"] for p in found["smileid-sdk-js"]], [3])
-        self.assertTrue(any("Could not list the spec-sync pull requests in smileid-sdk-go" in str(m) for m in printed))
+        self.assertTrue(any("Could not list the spec-sync and parity-port pull requests in smileid-sdk-go" in str(m) for m in printed))
         body = s.render_status_issue(prs=found, runs={}, pending=[], last_processed=None, run_url="r", now="n")
         self.assertIn("| `smileid-sdk-go` | could not be read in this run |", body)
 
@@ -1052,7 +1052,9 @@ class StatusTest(unittest.TestCase):
             self.assertEqual(s.main(["status", "--state-dir", state, "--results-dir", str(results.parent),
                                      "--planned-repos", '["smileid-sdk-go"]', "--sync-result", "success",
                                      "--run-url", RUN, "--body-file", str(Path(state) / "b.md")]), 0)
-        self.assertEqual(len([c for c in calls if c[0][:2] == ["pr", "list"] and c[1] == "app"]), len(s.ALL_REPOS))
+        # One list per repository for spec-sync PRs, and one per SDK for parity-port PRs.
+        self.assertEqual(len([c for c in calls if c[0][:2] == ["pr", "list"] and c[1] == "app"]),
+                         len(s.ALL_REPOS) + len(s.SDK_REPOS))
         body = (Path(state) / "b.md").read_text()
         runs = s.read_marker(body, s.ISSUE_MARKER)["runs"]
         self.assertEqual({k: v["result"] for k, v in runs.items()}, {"smileid-sdk-go": "updated", "smileid-sdk-php": "failed"})
@@ -1112,8 +1114,8 @@ class FakeGitHub:
         return ""
 
 
-class PrepareAndPublishTest(unittest.TestCase):
-    """Runs prepare and publish against a local bare repository with a fake gh."""
+class RepoHarness:
+    """Sets up a local bare repository and runs prepare and publish against it with a fake gh."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -1187,6 +1189,10 @@ class PrepareAndPublishTest(unittest.TestCase):
 
     def remote_files(self, branch):
         return sh(["git", "--git-dir", str(self.remote), "ls-tree", "--name-only", branch]).split()
+
+
+class PrepareAndPublishTest(RepoHarness, unittest.TestCase):
+    """Runs prepare and publish against a local bare repository with a fake gh."""
 
     def test_opens_a_draft_pr(self):
         fake = FakeGitHub()
@@ -1708,6 +1714,392 @@ class TemplateTest(unittest.TestCase):
         self.assertEqual(s.run(["false"], check=False)[0], 1)
         with self.assertRaises(s.SpecSyncError):
             s.run(["false"])
+
+
+
+
+SHA = "a" * 40
+
+
+def merged(number, *, title="Reject padded user ids", files=("usesmileid/client.py",), labels=(), author=None,
+           base="main", at="2026-11-30T10:00:00Z", head="fix-ids"):
+    return {"number": number, "title": title, "labels": [{"name": n} for n in labels],
+            "author": author or {"login": "alice", "is_bot": False}, "mergedAt": at,
+            "mergeCommit": {"oid": SHA}, "baseRefName": base, "headRefName": head,
+            "files": [{"path": f} for f in files]}
+
+
+def source(repo="smileid-sdk-python", number=7, at="2026-11-30T10:00:00Z", breaking=False):
+    return {"repo": repo, "number": number, "title": "Reject padded user ids",
+            "url": f"https://github.com/smileidentity/{repo}/pull/{number}", "merge_sha": SHA, "merged_at": at,
+            "breaking": breaking}
+
+
+class PortPlanTest(unittest.TestCase):
+    def test_port_source_filters(self):
+        repo = "smileid-sdk-python"
+        found, why = s.port_source(repo, merged(7, labels=["breaking"]), "main")
+        self.assertIsNone(why)
+        self.assertEqual((found["number"], found["breaking"], found["merge_sha"]), (7, True, SHA))
+        cases = {
+            "labelled parity-port": merged(1, labels=["parity-port"]),
+            "labelled spec-sync": merged(2, labels=["spec-sync"]),
+            "labelled parity:skip": merged(3, labels=["parity:skip"]),
+            "labelled release": merged(4, labels=["release"]),
+            "opened": merged(5, author={"login": "app/dependabot", "is_bot": True}),
+            "dependency update": merged(6, title="chore(deps): bump requests"),
+            "no library source": merged(8, files=("tests/test_client.py", "README.md")),
+            "merged into": merged(9, base="v12"),
+            "labelled dependencies": merged(10, labels=["dependencies"]),
+            "renovate[bot] opened": merged(11, author={"login": "renovate[bot]", "is_bot": False}),
+            "is a dependency update": merged(12, title="Bump pytest to 9"),
+            "workflow's own branch parity-port/go-3": merged(13, head="parity-port/go-3"),
+            "workflow's own branch spec-sync/rolling": merged(14, head="spec-sync/rolling"),
+        }
+        for expected, pr in cases.items():
+            found, why = s.port_source(repo, pr, "main")
+            self.assertIsNone(found, expected)
+            self.assertIn(expected, why)
+        # gh lists at most 100 files, so a bigger PR may change library source further down.
+        many = merged(15, files=[f"tests/t{i}.py" for i in range(s.PORT_FILES_LIMIT)])
+        self.assertIsNotNone(s.port_source(repo, many, "main")[0])
+
+    def test_library_source_paths(self):
+        paths = s.PORT_SOURCE_PATHS
+        self.assertTrue(paths["smileid-sdk-go"].search("client.go"))
+        self.assertTrue(paths["smileid-sdk-go"].search("generated/models.go"))
+        self.assertFalse(paths["smileid-sdk-go"].search("client_test.go"))
+        self.assertFalse(paths["smileid-sdk-go"].search("example/main.go"))
+        self.assertTrue(paths["smileid-sdk-rust"].search("src/client/mod.rs"))
+        self.assertFalse(paths["smileid-sdk-rust"].search("src/tests/aml.rs"))
+        self.assertTrue(paths["smileid-sdk-java"].search("src/main/java/X.java"))
+        self.assertFalse(paths["smileid-sdk-java"].search("src/test/java/XTest.java"))
+        self.assertEqual(set(paths), set(s.SDK_REPOS))
+
+    def test_titles_are_made_safe(self):
+        self.assertEqual(s.clean_title("Fix `x`\n<script>$(rm)"), "Fix x script (rm)")
+        self.assertEqual(len(s.clean_title("a" * 500)), s.MAX_PORT_TITLE)
+
+    def test_first_scan_only_starts_the_cursor(self):
+        fake = mock.Mock()
+        with mock.patch.object(s, "gh", fake), mock.patch("builtins.print"):
+            sources, cursor = s.scan_merged(s.SDK_REPOS, "tok", {}, "2026-12-01T06:00:00Z")
+        self.assertEqual(sources, [])
+        self.assertEqual(cursor, {repo: "2026-12-01T06:00:00Z" for repo in s.SDK_REPOS})
+        fake.assert_not_called()
+
+    def test_scan_reads_merged_prs_since_the_cursor(self):
+        calls = []
+
+        def fake_gh(args, token, **kwargs):
+            calls.append(args)
+            if args[:2] == ["repo", "view"]:
+                return "main\n"
+            repo = args[args.index("--repo") + 1].split("/")[1]
+            if repo == "smileid-sdk-go":
+                raise s.SpecSyncError("boom")
+            if repo == "smileid-sdk-python":
+                return json.dumps([merged(7, at="2026-11-30T12:00:00Z"), merged(6, labels=["release"])])
+            return "[]"
+
+        cursor = {"smileid-sdk-go": "2026-11-30T06:00:00Z", "smileid-sdk-python": "2026-11-30T06:00:00Z"}
+        with mock.patch.object(s, "gh", fake_gh), mock.patch("builtins.print"):
+            sources, moved = s.scan_merged(["smileid-sdk-go", "smileid-sdk-python"], "tok", cursor,
+                                           "2026-12-01T06:00:00Z")
+        self.assertEqual([(x["repo"], x["number"]) for x in sources], [("smileid-sdk-python", 7)])
+        # Go couldn't be read, so its cursor stays and the next run looks again.
+        self.assertEqual(moved, {"smileid-sdk-go": "2026-11-30T06:00:00Z", "smileid-sdk-python": "2026-12-01T06:00:00Z"})
+        listing = next(c for c in calls if c[:2] == ["pr", "list"] and "smileidentity/smileid-sdk-python" in c)
+        # An hour of overlap, for PRs GitHub's search hadn't indexed at the last scan.
+        self.assertIn("merged:>=2026-11-30T05:00:00Z", listing)
+
+    def test_scan_keeps_the_cursor_when_the_list_is_full(self):
+        full = json.dumps([merged(n, labels=["release"]) for n in range(s.PORT_SCAN_LIMIT)])
+
+        def fake_gh(args, token, **kwargs):
+            return "main\n" if args[:2] == ["repo", "view"] else full
+
+        cursor = {"smileid-sdk-python": "2026-11-30T06:00:00Z"}
+        with mock.patch.object(s, "gh", fake_gh), mock.patch("builtins.print"):
+            _, moved = s.scan_merged(["smileid-sdk-python"], "tok", cursor, "2026-12-01T06:00:00Z")
+        self.assertEqual(moved, cursor)
+
+    def test_plan_ports_one_job_per_other_sdk(self):
+        units, new = s.plan_ports({}, [source(breaking=True)], api_tag="v3.20.0")
+        self.assertEqual(new, [source(breaking=True)])
+        self.assertEqual([u["repo"] for u in units], [r for r in s.SDK_REPOS if r != "smileid-sdk-python"])
+        u = units[0]
+        self.assertEqual((u["kind"], u["branch"], u["base_tag"], u["spec_tag"], u["breaking"]),
+                         ("port", "parity-port/python-7", "v3.20.0", "v3.20.0", True))
+        self.assertIsNone(s.port_unit_problem(u))
+
+    def test_plan_ports_waiting_first_capped_and_skips_done(self):
+        records = {
+            "go-3": {"source": source("smileid-sdk-go", 3, at="2026-11-20T00:00:00Z"),
+                     "done": {r: {} for r in s.SDK_REPOS if r not in ("smileid-sdk-go", "smileid-sdk-rust")}},
+            "js-4": {"source": source("smileid-sdk-js", 4), "done": {}, "complete": True},
+        }
+        scanned = [source("smileid-sdk-python", n, at=f"2026-11-30T1{n}:00:00Z") for n in (7, 8, 9)]
+        units, new = s.plan_ports(records, scanned, api_tag="v3.20.0")
+        self.assertEqual([x["number"] for x in new], [7, 8, 9])
+        by_source = {}
+        for u in units:
+            by_source.setdefault(u["branch"], []).append(u["repo"])
+        # Go's leftover SDK first, then new sources up to the cap; python-9 waits for the next run.
+        self.assertEqual(list(by_source), ["parity-port/go-3", "parity-port/python-7", "parity-port/python-8"])
+        self.assertEqual(by_source["parity-port/go-3"], ["smileid-sdk-rust"])
+        # A source already recorded isn't new again.
+        units, new = s.plan_ports({"python-7": {"source": scanned[0], "done": {}}}, scanned[:1])
+        self.assertEqual(new, [])
+        self.assertEqual(len(units), 6)
+
+    def test_failing_ports_give_up_and_free_their_slot(self):
+        state = Path(tempfile.mkdtemp())
+        stuck = [source("smileid-sdk-go", n, at=f"2026-11-2{n}T00:00:00Z") for n in (1, 2, 3)]
+        records = {}
+        with mock.patch("builtins.print"):
+            for attempt in range(s.MAX_PORT_ATTEMPTS):
+                units, new = s.plan_ports(records, stuck if attempt == 0 else [])
+                self.assertEqual({u["source_number"] for u in units}, {1, 2, 3})
+                failed = [{"repo": u["repo"], "branch": u["branch"], "status": "failed"} for u in units]
+                s.mark_ports(state, {"cursor": {}, "new": new}, {"include": units}, failed, NOW, RUN)
+                records, _ = s.load_ports(state)
+        self.assertTrue(all(r["complete"] for r in records.values()))
+        self.assertEqual(len(records["go-1"]["gave_up"]), 6)
+        self.assertNotIn("done", {k for r in records.values() for k, v in r.items() if v})
+        # A new source now gets planned.
+        units, _ = s.plan_ports(records, [source("smileid-sdk-python", 9)])
+        self.assertEqual({u["source_number"] for u in units}, {9})
+
+    def test_a_success_resets_the_attempts(self):
+        state = Path(tempfile.mkdtemp())
+        units, new = s.plan_ports({}, [source()])
+        failed = [{"repo": u["repo"], "branch": u["branch"], "status": "failed"} for u in units]
+        s.mark_ports(state, {"cursor": {}, "new": new}, {"include": units}, failed, NOW, RUN)
+        records, _ = s.load_ports(state)
+        self.assertEqual(records["python-7"]["attempts"]["smileid-sdk-go"], 1)
+        ok = [{"repo": u["repo"], "branch": u["branch"], "status": "updated"} for u in units]
+        s.mark_ports(state, {"cursor": {}, "new": []}, {"include": units}, ok, NOW, RUN)
+        records, _ = s.load_ports(state)
+        self.assertEqual(records["python-7"]["attempts"], {})
+        self.assertTrue(records["python-7"]["complete"])
+
+    def test_plan_ports_respects_repos(self):
+        units, _ = s.plan_ports({}, [source()], repos="go,fixtures")
+        self.assertEqual([u["repo"] for u in units], ["smileid-sdk-go"])
+
+    def test_plan_runs_ports_alongside_sync_jobs(self):
+        units, _ = s.plan_ports({}, [source()], api_tag="v3.12.0")
+        pending = [record("v3.12.0", "v3.11.0")]
+        result = s.plan(pending, latest_api_tag="v3.12.0", port_units=units)
+        branches = {(i["repo"], i["branch"]) for i in result["matrix"]["include"]}
+        self.assertIn(("smileid-sdk-go", "spec-sync/rolling"), branches)
+        self.assertIn(("smileid-sdk-go", "parity-port/python-7"), branches)
+        self.assertTrue(result["has_work"])
+        # A run limited to some repositories ports only to those.
+        result = s.plan([], latest_api_tag="v3.12.0", port_units=units, repos="go")
+        self.assertEqual([i["repo"] for i in result["matrix"]["include"]], ["smileid-sdk-go"])
+
+    def test_port_unit_problem(self):
+        units, _ = s.plan_ports({}, [source()])
+        good = units[0]
+        self.assertIsNone(s.port_unit_problem(good))
+        for change, expected in (({"branch": "spec-sync/rolling"}, "branch"),
+                                 ({"repo": "smileid-sdk-python"}, "two different SDKs"),
+                                 ({"source_repo": "smileid-sdk-fixtures"}, "two different SDKs"),
+                                 ({"source_sha": "main"}, "source commit"),
+                                 ({"source_number": "x"}, "PR number")):
+            self.assertIn(expected, s.port_unit_problem({**good, **change}))
+
+    def test_mark_ports(self):
+        state = Path(tempfile.mkdtemp())
+        units, new = s.plan_ports({}, [source()])
+        matrix = {"include": units}
+        results = [{"repo": u["repo"], "branch": u["branch"], "status": "updated"} for u in units[:5]]
+        results.append({"repo": units[5]["repo"], "branch": units[5]["branch"], "status": "failed"})
+        ports = {"cursor": {"smileid-sdk-python": "2026-12-01T06:00:00Z", "bad": "x"}, "new": new}
+        self.assertEqual(s.mark_ports(state, ports, matrix, results, NOW, RUN), [])
+        records, cursor = s.load_ports(state)
+        self.assertEqual(cursor, {"smileid-sdk-python": "2026-12-01T06:00:00Z"})
+        self.assertEqual(len(records["python-7"]["done"]), 5)
+        self.assertFalse(records["python-7"].get("complete"))
+        # The failed SDK is planned again, and completes the source.
+        units, new = s.plan_ports(records, [])
+        self.assertEqual(([u["repo"] for u in units], new), ([matrix["include"][5]["repo"]], []))
+        results = [{"repo": units[0]["repo"], "branch": units[0]["branch"], "status": "no_change"}]
+        self.assertEqual(s.mark_ports(state, {"cursor": {}, "new": []}, {"include": units}, results, NOW, RUN),
+                         ["python-7"])
+        records, cursor = s.load_ports(state)
+        self.assertTrue(records["python-7"]["complete"])
+        self.assertEqual(cursor, {"smileid-sdk-python": "2026-12-01T06:00:00Z"})
+        self.assertEqual(s.plan_ports(records, [])[0], [])
+
+    def test_mark_processed_command_records_ports(self):
+        state = Path(tempfile.mkdtemp())
+        units, new = s.plan_ports({}, [source()])
+        results_dir = state / "results"
+        results_dir.mkdir()
+        (results_dir / "job-result.json").write_text(json.dumps(
+            {"repo": units[0]["repo"], "branch": units[0]["branch"], "status": "updated"}))
+        with mock.patch("builtins.print"):
+            code = s.main(["mark-processed", "--state-dir", str(state), "--matrix", json.dumps({"include": units}),
+                           "--results-dir", str(results_dir), "--run-url", RUN,
+                           "--ports", json.dumps({"cursor": {}, "new": new})])
+        self.assertEqual(code, 0)
+        records, _ = s.load_ports(state)
+        self.assertEqual(list(records["python-7"]["done"]), [units[0]["repo"]])
+
+    def test_promote_handles_port_prs(self):
+        green = [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+        body = s.write_marker(s.PR_MARKER, {"kind": "port", "ready_ok": True})
+        listed = {
+            "parity-port": [
+                {"number": 5, "url": "u5", "isDraft": True, "headRefName": "parity-port/python-7",
+                 "statusCheckRollup": green, "body": body, "isCrossRepository": False, "changedFiles": 2,
+                 "author": BOT_AUTHOR},
+                # A person's PR that someone labelled parity-port is left alone.
+                {"number": 6, "url": "u6", "isDraft": True, "headRefName": "my-port", "statusCheckRollup": green,
+                 "body": body, "isCrossRepository": False, "changedFiles": 2, "author": BOT_AUTHOR},
+                {"number": 8, "url": "u8", "isDraft": True, "headRefName": "parity-port/python-9",
+                 "statusCheckRollup": green, "body": body, "isCrossRepository": False, "changedFiles": 0,
+                 "author": BOT_AUTHOR},
+            ],
+        }
+        calls = []
+
+        def fake_gh(args, token, **kwargs):
+            calls.append(args)
+            if args[:2] == ["pr", "list"]:
+                return json.dumps(listed.get(args[args.index("--label") + 1], []))
+            return ""
+
+        with mock.patch.object(s, "gh", fake_gh), mock.patch("builtins.print"):
+            found = s.promote_prs(["smileid-sdk-go"], "tok", "v3.30.0", bot=BOT)
+        self.assertIn(["pr", "ready", "5", "--repo", "smileidentity/smileid-sdk-go"], calls)
+        self.assertFalse(any(c[:3] == ["pr", "ready", "6"] for c in calls))
+        self.assertTrue(any(c[:3] == ["pr", "close", "8"] for c in calls))
+        # A port records no spec tag, so a newer spec never moves it back to draft.
+        self.assertEqual([(p["number"], p["draft"], p["behind"]) for p in found["smileid-sdk-go"]], [(5, False, False)])
+
+
+class PortPrepareAndPublishTest(RepoHarness, unittest.TestCase):
+    """A port of smileid-sdk-python#7 to Go, against local bare repositories and a fake gh."""
+
+    def setUp(self):
+        super().setUp()
+        source_remote = self.tmp / "remote" / "smileidentity" / "smileid-sdk-python.git"
+        sh(["git", "init", "-q", "--bare", "-b", "main", str(source_remote)])
+        seed = self.tmp / "py-seed"
+        sh(["git", "init", "-q", "-b", "main", str(seed)])
+        (seed / "usesmileid").mkdir()
+        (seed / "usesmileid" / "client.py").write_text("def verify(user_id):\n    return user_id.strip()\n")
+        sh(["git", "add", "-A"], seed)
+        sh(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "seed"], seed)
+        sh(["git", "push", "-q", str(source_remote), "main"], seed)
+        sha = sh(["git", "rev-parse", "HEAD"], seed).strip()
+        units, _ = s.plan_ports({}, [{**source(breaking=True), "merge_sha": sha}], api_tag="v3.12.0")
+        self.unit = next(u for u in units if u["repo"] == "smileid-sdk-go")
+        self.port_template = (ROOT / "scripts" / "spec_sync" / "port-prompt.md").read_text()
+        self.association = "MEMBER"
+
+    def port_fake(self, open_pr=None):
+        fake = FakeGitHub(open_pr)
+        plain = fake.__call__
+
+        def call(args, token, check=True, **kwargs):
+            if args[:2] == ["pr", "diff"]:
+                fake.calls.append(args)
+                return (0, "--- a/usesmileid/client.py\n+++ b/usesmileid/client.py\n+    reject padded ids\n", "")
+            if args[0] == "api" and "/pulls/" in args[1]:
+                fake.calls.append(args)
+                return (0, json.dumps({"title": "Reject padded user ids", "body": "Secret details",
+                                       "author_association": self.association}), "")
+            return plain(args, token, check=check, **kwargs)
+
+        call.calls = fake.calls
+        call.fake = fake
+        return call
+
+    def prepare(self, fake):
+        with mock.patch.object(s, "gh", fake):
+            self.prepared = s.prepare(u=self.unit, repo="smileid-sdk-go", workdir=self.work, ctx=self.ctx,
+                                      state_dir=self.state, template=self.port_template, token="", read_token="r",
+                                      source_token="src")
+        return self.prepared
+
+    def test_opens_a_draft_pr(self):
+        fake = self.port_fake()
+        self.prepare(fake)
+        task = (self.ctx / "TASK.md").read_text()
+        self.assertNotIn("{{", task)
+        for text in ("# Port smileid-sdk-python#7 to smileid-sdk-go", "Reject padded user ids",
+                     f"{self.ctx}/source.diff", "labelled `breaking`", "There is no open pull request yet.",
+                     "Do not fetch, pull or clone"):
+            self.assertIn(text, task)
+        self.assertIn("reject padded ids", (self.ctx / "source.diff").read_text())
+        self.assertIn("Secret details", (self.ctx / "source-pr.md").read_text())
+        self.assertNotIn("x-smile-token-product", task)
+        self.assertTrue((self.ctx / "source" / "usesmileid" / "client.py").exists())
+        self.assertEqual(self.prepared["base"], self.prepared["default_sha"])
+
+        self.claude()
+        outcome = self.publish(fake)
+        self.assertEqual(outcome["status"], "updated")
+        self.assertIn("phone.go", self.remote_files("parity-port/python-7"))
+        create = next(c for c in fake.calls if c[:2] == ["pr", "create"])
+        self.assertEqual([create[i + 1] for i, a in enumerate(create) if a == "--label"], ["parity-port", "breaking"])
+        self.assertIn("Port python#7: Reject padded user ids", create)
+        marker = s.read_marker(fake.fake.body, s.PR_MARKER)
+        self.assertEqual(marker["kind"], "port")
+        self.assertTrue(marker["ready_ok"])
+        self.assertNotIn("spec_tag", marker)
+        self.assertEqual(marker["source"]["number"], 7)
+        self.assertIn("which ports changes between the SDKs", fake.fake.body)
+        self.assertIn("smileid-sdk-python#7", fake.fake.body)
+        message = sh(["git", "--git-dir", str(self.remote), "log", "-1", "--format=%s", "parity-port/python-7"])
+        self.assertEqual(message.strip(), "Port python#7: Reject padded user ids")
+
+    def test_an_outside_authors_description_is_left_out(self):
+        self.association = "CONTRIBUTOR"
+        self.prepare(self.port_fake())
+        text = (self.ctx / "source-pr.md").read_text()
+        self.assertNotIn("Secret details", text)
+        self.assertIn("Reject padded user ids", text)
+
+    def test_no_change_opens_no_pr(self):
+        fake = self.port_fake()
+        self.prepare(fake)
+        self.claude(status="no_change", files={})
+        self.assertEqual(self.publish(fake)["status"], "no_change")
+        self.assertFalse(any(c[:2] == ["pr", "create"] for c in fake.calls))
+
+    def test_a_source_diff_that_cant_be_read_stops_the_job(self):
+        fake = FakeGitHub()
+        def fake_gh(args, token, check=True, **kw):
+            if args[:2] == ["pr", "diff"]:
+                return (1, "", "nope")
+            if args[0] == "api":
+                return (0, json.dumps({"title": "t", "body": "", "author_association": "MEMBER"}), "")
+            return fake(args, token, check=check)
+
+        with mock.patch.object(s, "gh", fake_gh):
+            with self.assertRaises(s.SpecSyncError):
+                s.prepare(u=self.unit, repo="smileid-sdk-go", workdir=self.work, ctx=self.ctx, state_dir=self.state,
+                          template=self.port_template, token="", read_token="", source_token="src")
+
+    def test_publish_refuses_a_unit_that_isnt_a_port(self):
+        fake = self.port_fake()
+        self.prepare(fake)
+        self.claude()
+        self.package()
+        good = self.unit
+        for change in ({"branch": "main"}, {"branch": "spec-sync/rolling"},
+                       {"source_repo": "smileid-sdk-go"}, {"repo": "smileid-sdk-fixtures"}):
+            self.unit = {**good, **change}
+            with self.assertRaisesRegex(s.SpecSyncError, "parity-port branch"):
+                self.publish(fake, package=False)
+        branches = sh(["git", "--git-dir", str(self.remote), "for-each-ref", "--format=%(refname:short)", "refs/heads"])
+        self.assertEqual(branches.split(), ["main"])
 
 
 if __name__ == "__main__":

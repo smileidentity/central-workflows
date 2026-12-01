@@ -48,6 +48,10 @@ ALL_REPOS = SDK_REPOS + [FIXTURES_REPO]
 ROLLING_BRANCH = "spec-sync/rolling"
 BACKFILL_BRANCH = "spec-sync/backfill"
 KINDS = ("rolling", "breaking", "scoped", "backfill")
+# Parity ports: a change merged in one SDK, made again in each of the others.
+PORT_KIND = "port"
+PORT_LABEL = "parity-port"
+PORT_BRANCH_PREFIX = "parity-port/"
 LABEL = "spec-sync"
 BREAKING_LABEL = "breaking"
 STATUS_TITLE = "SDK spec sync status"
@@ -543,7 +547,7 @@ def plan_backfill(targets_repos, manifests, specs, open_prs):
 
 
 def plan(pending, *, from_tag="", scope="", repos="", latest_api_tag=None, sync_due=True, api_tags=None,
-         open_prs=None, backfill=False, manifests=None, specs=None):
+         open_prs=None, backfill=False, manifests=None, specs=None, port_units=None):
     """Return the matrix of jobs to run and the records they consume.
 
     Each repository gets jobs only for the records it has not yet synced.
@@ -563,6 +567,10 @@ def plan(pending, *, from_tag="", scope="", repos="", latest_api_tag=None, sync_
     before from_tag, and records that change nothing in the public spec. The
     finish job marks those, and the tags of each job that succeeds, as processed
     for that repository.
+
+    port_units (see plan_ports) are the parity-port jobs for this run. They run
+    alongside the spec-sync jobs, on their own branches, in a run that is not
+    scoped or a backfill.
     """
     result = {"has_work": False, "mark_processed": False, "tags": [], "units": [], "settled": {},
               "matrix": {"include": []}}
@@ -606,6 +614,9 @@ def plan(pending, *, from_tag="", scope="", repos="", latest_api_tag=None, sync_
                 include.append({"repo": repo, **u})
                 if u not in units:
                     units.append(u)
+        for u in port_units or []:
+            if u["repo"] in targets:
+                include.append(u)
 
     consumed = merge_tags(*settled.values(), *(i["tags"] for i in include))
     result.update(
@@ -661,6 +672,8 @@ def merge_tags(*groups):
 
 
 def pr_title(u, spec_tag):
+    if u["kind"] == PORT_KIND:
+        return port_title(u)
     if u["kind"] == "breaking":
         return f"Breaking: sync with the API spec at {spec_tag}"
     if u["kind"] == "scoped":
@@ -686,7 +699,12 @@ def checks_table(result):
 
 
 def render_pr_body(*, repo, u, tags, spec_tag, lambda_prs, records, summary, result, ready_ok, run_url, now):
-    state = {"tags": tags, "spec_tag": spec_tag, "lambda_prs": lambda_prs, "ready_ok": ready_ok, "kind": u["kind"]}
+    if u["kind"] == PORT_KIND:
+        # No spec_tag: a port follows another SDK, not the spec, so it is never behind it.
+        state = {"kind": PORT_KIND, "ready_ok": ready_ok, "source": port_source_ref(u)}
+    else:
+        state = {"tags": tags, "spec_tag": spec_tag, "lambda_prs": lambda_prs, "ready_ok": ready_ok,
+                 "kind": u["kind"]}
     if u["kind"] == "scoped":
         # A later run refreshes this PR with the same scope.
         state["scope"] = u["scope"]
@@ -694,11 +712,13 @@ def render_pr_body(*, repo, u, tags, spec_tag, lambda_prs, records, summary, res
     intro = [
         write_marker(PR_MARKER, state),
         (
-            "This pull request comes from the spec-sync workflow in `smileidentity/central-workflows`. "
+            "This pull request comes from the spec-sync workflow in `smileidentity/central-workflows`"
+            + (", which ports changes between the SDKs. " if u["kind"] == PORT_KIND else ". ") +
             "Each run rewrites this description; it does not add comments."
         ),
         "",
-        f"It updates `{repo}` to match the V3 API spec at [`{spec_tag}`]({spec_link}).",
+        port_intro(u) if u["kind"] == PORT_KIND
+        else f"It updates `{repo}` to match the V3 API spec at [`{spec_tag}`]({spec_link}).",
     ]
     if u["kind"] == "breaking":
         intro.append("It contains breaking changes, so it is kept apart from the rolling spec-sync pull request.")
@@ -1083,16 +1103,13 @@ def default_branch(repo, token):
               token).strip()
 
 
-def prepare(*, u, repo, workdir, ctx, state_dir, template, token, read_token):
-    """Set up the working tree and Claude's context. Needs only a read token.
+def checkout_branch(repo, branch, workdir, token):
+    """Check out the branch to change: the open PR's, with the default branch merged in, or a new one.
 
-    Returns the state, including `base` (the commit Claude's change is
-    measured from) and `default_sha`, which the publish job checks.
+    Returns the default branch, its head, the open PR (or None), whether the
+    merge left conflicts, and the commit Claude's change is measured from.
     """
-    ctx = Path(ctx)
-    (ctx / "out").mkdir(parents=True, exist_ok=True)
     default = default_branch(repo, token)
-    branch = u["branch"]
     pr = find_open_pr(repo, branch, token)
     remote = f"{GIT_BASE}/{ORG}/{repo}.git"
     git(["fetch", "--quiet", remote, f"+refs/heads/{default}:refs/remotes/origin/{default}"], workdir, token)
@@ -1110,6 +1127,22 @@ def prepare(*, u, repo, workdir, ctx, state_dir, template, token, read_token):
     else:
         git(["checkout", "--quiet", "-B", branch, f"origin/{default}"], workdir)
     base = git(["rev-parse", f"origin/{branch}" if pr else f"origin/{default}"], workdir).strip()
+    return default, default_sha, pr, conflict, base
+
+
+def prepare(*, u, repo, workdir, ctx, state_dir, template, token, read_token, source_token=""):
+    """Set up the working tree and Claude's context. Needs only a read token.
+
+    Returns the state, including `base` (the commit Claude's change is
+    measured from) and `default_sha`, which the publish job checks.
+    """
+    ctx = Path(ctx)
+    (ctx / "out").mkdir(parents=True, exist_ok=True)
+    branch = u["branch"]
+    default, default_sha, pr, conflict, base = checkout_branch(repo, branch, workdir, token)
+    if u["kind"] == PORT_KIND:
+        return prepare_port(u=u, repo=repo, workdir=workdir, ctx=ctx, template=template, source_token=source_token,
+                            default=default, default_sha=default_sha, pr=pr, conflict=conflict, base=base)
 
     previous = read_marker(pr["body"], PR_MARKER) if pr else {}
     records = [r for r in (find_record(state_dir, t) for t in u["tags"]) if r]
@@ -1237,7 +1270,7 @@ def checks_coverage(u, repo, workdir):
     A scoped run covers only part of the spec, and an SDK without the file has not adopted the check yet. A
     refresh of a backfill PR moves it to a newer spec, which the rolling PR brings the file up to, not this one.
     """
-    if u["kind"] == "scoped" or (u["kind"] == "backfill" and u.get("refresh")):
+    if u["kind"] in ("scoped", PORT_KIND) or (u["kind"] == "backfill" and u.get("refresh")):
         return False
     return repo in SDK_REPOS and (Path(workdir) / spec_coverage.MANIFEST).is_file()
 
@@ -1398,7 +1431,11 @@ def publish(*, u, workdir, bundle, out, state_dir, write_token, bot_name, bot_em
     out, bundle = Path(out), Path(bundle)
     out.mkdir(parents=True, exist_ok=True)
     repo = u["repo"]
-    if repo not in ALL_REPOS or not str(u.get("branch", "")).startswith("spec-sync/"):
+    if u.get("kind") == PORT_KIND:
+        problem = port_unit_problem(u)
+        if problem:
+            raise SpecSyncError(f"The job does not describe a parity-port branch ({problem}), so nothing was pushed")
+    elif repo not in ALL_REPOS or not str(u.get("branch", "")).startswith("spec-sync/"):
         raise SpecSyncError("The job does not describe a spec-sync branch, so nothing was pushed")
     default = default_branch(repo, write_token)
     if u["branch"] == default:
@@ -1483,7 +1520,7 @@ def publish(*, u, workdir, bundle, out, state_dir, write_token, bot_name, bot_em
     code, _, _ = git(["diff", "--cached", "--quiet"], workdir, check=False)
     if code != 0 or merging:
         git(["-c", f"user.name={bot_name}", "-c", f"user.email={bot_email}", "commit", "--quiet",
-             "--no-verify", "-m", pr_title(u, u["spec_tag"]) if u["kind"] == "backfill"
+             "--no-verify", "-m", pr_title(u, u["spec_tag"]) if u["kind"] in ("backfill", PORT_KIND)
              else f"Sync with the API spec at {u['spec_tag']}"], workdir)
     head = git(["rev-parse", "HEAD"], workdir).strip()
     pushed = head != base or not pr
@@ -1499,7 +1536,7 @@ def publish(*, u, workdir, bundle, out, state_dir, write_token, bot_name, bot_em
     spec_tag = max([u["spec_tag"], *([previous["spec_tag"]] if previous.get("spec_tag") else [])], key=tag_key)
     lambda_prs = sorted(set(previous.get("lambda_prs", [])) | set(u["lambda_prs"]))
     records = [r for r in (find_record(state_dir, t) for t in tags) if r]
-    if checks_spec_changes(repo):
+    if checks_spec_changes(repo) and u["kind"] != PORT_KIND:
         # The specs come from the publish job's own download, not the sync job's runner.
         old = load_spec(spec_dir, u["base_tag"]) if spec_dir else None
         new = load_spec(spec_dir, u["spec_tag"]) if spec_dir else None
@@ -1545,8 +1582,9 @@ def publish(*, u, workdir, bundle, out, state_dir, write_token, bot_name, bot_em
         url = pr["url"]
     else:
         args = ["pr", "create", "--repo", full, "--draft", "--base", default, "--head", u["branch"],
-                "--title", title, "--body-file", str(body_file), "--label", LABEL]
-        if u["kind"] == "breaking":
+                "--title", title, "--body-file", str(body_file),
+                "--label", PORT_LABEL if u["kind"] == PORT_KIND else LABEL]
+        if u["kind"] == "breaking" or (u["kind"] == PORT_KIND and u.get("breaking")):
             args += ["--label", BREAKING_LABEL]
         url = gh(args, write_token).strip().splitlines()[-1]
     outcome["pr_url"] = url
@@ -1625,26 +1663,39 @@ def promote_prs(repos, token, latest_api_tag=None, *, bot):
     found = {}
     for repo in repos:
         # One repository that can't be read must not stop the others or the status issue.
+        listed, seen = [], set()
         try:
-            out = gh(
-                ["pr", "list", "--repo", f"{ORG}/{repo}", "--label", LABEL, "--state", "open",
-                 "--json", "number,url,title,isDraft,body,headRefName,statusCheckRollup,isCrossRepository,changedFiles,author",
-                 "--limit", "50"],
-                token,
-            )
+            for label, prefix in ((LABEL, "spec-sync/"), (PORT_LABEL, PORT_BRANCH_PREFIX)):
+                if label == PORT_LABEL and repo not in SDK_REPOS:
+                    continue
+                out = gh(
+                    ["pr", "list", "--repo", f"{ORG}/{repo}", "--label", label, "--state", "open",
+                     "--json", "number,url,title,isDraft,body,headRefName,statusCheckRollup,isCrossRepository,changedFiles,author",
+                     "--limit", "50"],
+                    token,
+                )
+                for pr in json.loads(out or "[]"):
+                    # A parity-port PR counts only on a parity-port branch, so a person's PR that someone
+                    # labelled parity-port is never touched.
+                    if label == PORT_LABEL and not str(pr.get("headRefName", "")).startswith(prefix):
+                        continue
+                    if pr.get("number") not in seen:
+                        seen.add(pr.get("number"))
+                        listed.append({**pr, "_label": label})
         except SpecSyncError as e:
-            print(f"::warning::Could not list the spec-sync pull requests in {repo}: {e}")
+            print(f"::warning::Could not list the spec-sync and parity-port pull requests in {repo}: {e}")
             found[repo] = None
             continue
         prs = []
-        for pr in json.loads(out or "[]"):
+        for pr in listed:
             if pr.get("isCrossRepository", True):
                 continue
             if not by_bot(pr, bot):
-                print(f"::notice::{pr['url']} has the {LABEL} label, but {author_login(pr)} opened it, not the "
-                      "workflow, so it was left alone.")
+                print(f"::notice::{pr['url']} has the {pr.get('_label', LABEL)} label, but {author_login(pr)} opened "
+                      "it, not the workflow, so it was left alone.")
                 continue
-            if pr.get("changedFiles") == 0 and str(pr.get("headRefName", "")).startswith("spec-sync/"):
+            if pr.get("changedFiles") == 0 and str(pr.get("headRefName", "")).startswith(
+                    ("spec-sync/", PORT_BRANCH_PREFIX)):
                 try:
                     close_empty_pr(repo, pr, token)
                 except SpecSyncError as e:
@@ -1821,6 +1872,350 @@ def fetch_spec(tag):
     return data if isinstance(data, dict) else None
 
 
+# ---------------------------------------------------------------------------
+# Parity ports
+#
+# Once a day, the sync run looks for PRs merged in each SDK since its last look,
+# and asks Claude to make the same change in each of the other SDKs. Each
+# source PR gets one parity-port/<sdk>-<number> PR per other SDK, and the same
+# isolation as spec sync: Claude works with read tokens only, and the publish
+# job checks and pushes its patch. Ports run in this workflow, so they share its
+# concurrency group and never run at the same time as another sync.
+
+PORT_STATE = "ports"
+PORT_CURSOR = "ports-cursor.json"
+# PRs that are never ported: the workflows' own, releases, dependency updates and opt-outs.
+PORT_SKIP_LABELS = {LABEL, PORT_LABEL, "parity:skip", "release", "dependencies"}
+PORT_SKIP_TITLE = re.compile(r"^(chore|build)\(deps(-dev)?\)|^bump ", re.IGNORECASE)
+# Library source in each SDK. A PR that changes only tests, docs, examples or CI isn't ported.
+PORT_SOURCE_PATHS = {
+    "smileid-sdk-go": re.compile(r"^(generated/)?[^/]+(?<!_test)\.go$"),
+    "smileid-sdk-java": re.compile(r"^src/main/"),
+    "smileid-sdk-js": re.compile(r"^src/"),
+    "smileid-sdk-php": re.compile(r"^src/"),
+    "smileid-sdk-python": re.compile(r"^usesmileid/"),
+    "smileid-sdk-ruby": re.compile(r"^lib/"),
+    "smileid-sdk-rust": re.compile(r"^src/(?!tests/)"),
+}
+# Each run ports at most this many source PRs; the rest wait for the next run.
+MAX_PORT_SOURCES = 3
+# A port job that fails this many runs in a row is given up on, so it can't hold a slot forever.
+MAX_PORT_ATTEMPTS = 3
+MAX_PORT_TITLE = 120
+# gh pr list asks for at most this many merged PRs, and at most 100 files of each.
+PORT_SCAN_LIMIT = 100
+PORT_FILES_LIMIT = 100
+# Each scan starts this long before the last one, so a PR that GitHub's search
+# hadn't indexed yet is found next time. Port records drop the repeats.
+PORT_SCAN_OVERLAP = dt.timedelta(hours=1)
+# Only these authors' PR descriptions reach Claude. Anyone can open a PR in the
+# public SDK repositories and edit its description after it merges.
+TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
+ISO_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+PORT_SDK_NOTE = (
+    "The integration cases live in the private `smileid-sdk-fixtures` repository. A read-only copy is at "
+    "`{ctx}/fixtures` if this run could read it. Do not edit it: its cases are generated from sandbox."
+)
+
+
+def now_iso():
+    return dt.datetime.now(dt.UTC).strftime(ISO_FORMAT)
+
+
+def port_url(repo, number):
+    return f"https://github.com/{ORG}/{repo}/pull/{int(number)}"
+
+
+def source_order(source):
+    return (source.get("merged_at", ""), source["repo"], source["number"])
+
+
+def port_key(repo, number):
+    return f"{short(repo)}-{int(number)}"
+
+
+def clean_title(text):
+    """A PR title made safe to quote on one line in Claude's task and in a PR title."""
+    text = re.sub(r"\s+", " ", re.sub(r"[`<>$|]+", " ", str(text))).strip()
+    return text[:MAX_PORT_TITLE].strip() or "untitled"
+
+
+def port_source(repo, pr, default):
+    """A merged PR as a port source, or (None, why it isn't ported)."""
+    labels = {(label or {}).get("name") for label in pr.get("labels") or []}
+    author = pr.get("author") or {}
+    login = str(author.get("login") or "")
+    if pr.get("baseRefName") != default:
+        return None, f"it merged into {pr.get('baseRefName')}, not {default}"
+    skipped = sorted(labels & PORT_SKIP_LABELS)
+    if skipped:
+        return None, f"it is labelled {', '.join(skipped)}"
+    if author.get("is_bot") or login.startswith("app/") or login.endswith("[bot]"):
+        return None, f"{login or 'a bot'} opened it"
+    head = str(pr.get("headRefName") or "")
+    if head.startswith((PORT_BRANCH_PREFIX, "spec-sync/")):
+        return None, f"it came from the workflow's own branch {head}"
+    if PORT_SKIP_TITLE.search(str(pr.get("title") or "")):
+        return None, "it is a dependency update"
+    files = [str((f or {}).get("path") or "") for f in pr.get("files") or []]
+    # gh lists at most PORT_FILES_LIMIT files, so a bigger PR may change library source further down.
+    if len(files) < PORT_FILES_LIMIT and not any(PORT_SOURCE_PATHS[repo].search(f) for f in files):
+        return None, "it changes no library source"
+    sha = str((pr.get("mergeCommit") or {}).get("oid") or "")
+    if not SHA_RE.match(sha):
+        return None, "it has no merge commit"
+    return {"repo": repo, "number": int(pr["number"]), "title": clean_title(pr.get("title")),
+            "url": port_url(repo, pr["number"]), "merge_sha": sha,
+            "merged_at": str(pr.get("mergedAt") or ""), "breaking": BREAKING_LABEL in labels}, None
+
+
+def scan_merged(repos, token, cursor, now):
+    """Port sources merged in each SDK since the cursor. Returns (sources, new cursor).
+
+    The cursor maps each SDK to the time it was last scanned. An SDK with no
+    cursor is scanned from now, so the first run doesn't port the past. An SDK
+    that can't be read keeps its cursor, so the next run looks again.
+    """
+    sources, moved = [], dict(cursor)
+    for repo in repos:
+        since = cursor.get(repo)
+        if not (isinstance(since, str) and ISO_RE.match(since)):
+            moved[repo] = now
+            print(f"Started looking for {repo} PRs to port from {now}.")
+            continue
+        start = (dt.datetime.strptime(since, ISO_FORMAT) - PORT_SCAN_OVERLAP).strftime(ISO_FORMAT)
+        try:
+            default = default_branch(repo, token)
+            out = gh(["pr", "list", "--repo", f"{ORG}/{repo}", "--state", "merged", "--base", default,
+                      "--search", f"merged:>={start}", "--json",
+                      "number,title,labels,author,mergedAt,mergeCommit,baseRefName,headRefName,files",
+                      "--limit", str(PORT_SCAN_LIMIT)], token)
+        except SpecSyncError as e:
+            print(f"::warning::Could not list the merged PRs in {repo}, so none are ported this run: {e}")
+            continue
+        found = json.loads(out or "[]")
+        for pr in found:
+            source, why = port_source(repo, pr, default)
+            if source:
+                sources.append(source)
+            else:
+                print(f"Not porting {repo}#{pr.get('number')}: {why}.")
+        if len(found) >= PORT_SCAN_LIMIT:
+            # Some merged PRs may not have been listed, so look from the same place next time.
+            print(f"::warning::{repo} has {PORT_SCAN_LIMIT} or more PRs merged since {since}, so some may not "
+                  "have been checked for porting yet. The next run looks again from the same time.")
+            continue
+        moved[repo] = now
+    return sorted(sources, key=source_order), moved
+
+
+def load_ports(state_dir):
+    """The port records, keyed by port_key, and the scan cursor."""
+    state = Path(state_dir) / "state"
+    records = {}
+    folder = state / PORT_STATE
+    if folder.is_dir():
+        for path in sorted(folder.glob("*.json")):
+            record = read_json(path)
+            if isinstance(record, dict) and isinstance(record.get("source"), dict):
+                records[path.stem] = record
+    cursor = read_json(state / PORT_CURSOR, {})
+    return records, cursor.get("since", {}) if isinstance(cursor, dict) else {}
+
+
+def port_targets(source):
+    return [repo for repo in SDK_REPOS if repo != source["repo"]]
+
+
+def plan_ports(records, scanned, *, repos="", api_tag=""):
+    """The port jobs for this run, and the new sources to record.
+
+    Sources still waiting for an SDK come first, oldest first, then new ones,
+    up to MAX_PORT_SOURCES. Each gets a job in every other SDK chosen that
+    hasn't taken it yet, or been given up on after MAX_PORT_ATTEMPTS failures.
+    """
+    chosen = [r for r in select_repos(repos) if r in SDK_REPOS]
+    new = [x for x in scanned if port_key(x["repo"], x["number"]) not in records]
+    waiting = [r["source"] for r in records.values() if not r.get("complete")]
+    candidates = sorted(waiting, key=source_order) + new
+    units, used = [], 0
+    for source in candidates:
+        record = records.get(port_key(source["repo"], source["number"])) or {}
+        handled = set(record.get("done", {})) | set(record.get("gave_up", {}))
+        targets = [t for t in port_targets(source) if t in chosen and t not in handled]
+        if not targets:
+            continue
+        if used == MAX_PORT_SOURCES:
+            break
+        used += 1
+        for target in targets:
+            units.append({
+                "repo": target, "kind": PORT_KIND, "branch": PORT_BRANCH_PREFIX + port_key(source["repo"], source["number"]),
+                # A port doesn't change the spec; the tags only give the sync job's steps a spec to fetch.
+                "base_tag": api_tag, "spec_tag": api_tag, "tags": [], "lambda_prs": [], "scope": "",
+                "source_repo": source["repo"], "source_number": source["number"], "source_title": source["title"],
+                "source_sha": source["merge_sha"], "breaking": bool(source.get("breaking")),
+            })
+    return units, new
+
+
+def port_unit_problem(u):
+    """Why a matrix entry isn't a port job the workflow would plan, or None."""
+    source, target = u.get("source_repo"), u.get("repo")
+    if target not in SDK_REPOS or source not in SDK_REPOS or source == target:
+        return "its repositories aren't two different SDKs"
+    try:
+        number = int(u.get("source_number"))
+    except (TypeError, ValueError):
+        return "it has no source PR number"
+    if u.get("branch") != PORT_BRANCH_PREFIX + port_key(source, number):
+        return "its branch doesn't match its source PR"
+    if not SHA_RE.match(str(u.get("source_sha") or "")):
+        return "it has no source commit"
+    return None
+
+
+def port_source_ref(u):
+    return {"repo": u["source_repo"], "number": int(u["source_number"]), "sha": u["source_sha"],
+            "breaking": bool(u.get("breaking"))}
+
+
+def port_title(u):
+    return f"Port {short(u['source_repo'])}#{int(u['source_number'])}: {clean_title(u['source_title'])}"
+
+
+def port_intro(u):
+    url = port_url(u["source_repo"], u["source_number"])
+    text = (f"It makes the change from [{u['source_repo']}#{int(u['source_number'])}]({url}) in `{u['repo']}`, "
+            "so the SDKs stay in step.")
+    if u.get("breaking"):
+        text += " The source PR is labelled `breaking`, so this one is too."
+    return text
+
+
+def mark_ports(state_dir, ports, matrix, job_results, now, run_url):
+    """Record new port sources, the scan cursor, and the SDKs that took each source.
+
+    A job counts as done when every result for it is in DONE_STATUSES, as for a
+    sync. A job that isn't done counts as an attempt; after MAX_PORT_ATTEMPTS
+    the SDK is given up on and listed as needing a person. A source is complete
+    once every other SDK has taken it or been given up on, after which no run
+    plans it again.
+    """
+    state = Path(state_dir) / "state"
+    folder = state / PORT_STATE
+    folder.mkdir(parents=True, exist_ok=True)
+    cursor = ports.get("cursor")
+    if isinstance(cursor, dict) and cursor:
+        previous = read_json(state / PORT_CURSOR, {})
+        since = dict(previous.get("since", {})) if isinstance(previous, dict) else {}
+        since.update({repo: at for repo, at in cursor.items() if repo in SDK_REPOS and ISO_RE.match(str(at))})
+        (state / PORT_CURSOR).write_text(json.dumps({"since": since}, indent=2, sort_keys=True) + "\n")
+    for source in ports.get("new", []):
+        path = folder / f"{port_key(source['repo'], source['number'])}.json"
+        if not path.exists():
+            path.write_text(json.dumps({"source": source, "done": {}, "found_by": run_url, "found_at": now},
+                                       indent=2, sort_keys=True) + "\n")
+    statuses = {}
+    for result in job_results:
+        if isinstance(result, dict):
+            statuses.setdefault((result.get("repo"), result.get("branch")), []).append(result.get("status"))
+    finished = []
+    for entry in matrix.get("include", []):
+        if entry.get("kind") != PORT_KIND or port_unit_problem(entry):
+            continue
+        found = statuses.get((entry["repo"], entry["branch"]))
+        path = folder / f"{port_key(entry['source_repo'], entry['source_number'])}.json"
+        record = read_json(path)
+        if not isinstance(record, dict) or not isinstance(record.get("source"), dict):
+            continue
+        if found and all(status in DONE_STATUSES for status in found):
+            record.setdefault("done", {})[entry["repo"]] = {"at": now, "by": run_url, "status": found[-1]}
+            record.get("attempts", {}).pop(entry["repo"], None)
+        else:
+            attempts = record.setdefault("attempts", {})
+            attempts[entry["repo"]] = int(attempts.get(entry["repo"], 0)) + 1
+            if attempts[entry["repo"]] >= MAX_PORT_ATTEMPTS:
+                record.setdefault("gave_up", {})[entry["repo"]] = {"at": now, "by": run_url}
+                attempts.pop(entry["repo"])
+                print(f"::warning::Gave up porting {entry['source_repo']}#{entry['source_number']} to "
+                      f"{entry['repo']} after {MAX_PORT_ATTEMPTS} failed runs. Port it by hand.")
+        handled = set(record.get("done", {})) | set(record.get("gave_up", {}))
+        if handled >= set(port_targets(record["source"])):
+            record["complete"] = True
+            finished.append(path.stem)
+        path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+    return finished
+
+
+def port_kind_note(u):
+    if u.get("breaking"):
+        return ("The source pull request is labelled `breaking`, so this port makes the same breaking change. "
+                "Make it cleanly, and describe the migration for SDK users in your summary.")
+    return ("The source pull request is not breaking. Do not make breaking changes to this SDK's public API. "
+            "If the change cannot be made without one, leave that part out and list it under gaps.")
+
+
+def prepare_port(*, u, repo, workdir, ctx, template, source_token, default, default_sha, pr, conflict, base):
+    """Write Claude's context for a port: the source PR's description, its diff and the source SDK as merged."""
+    problem = port_unit_problem(u)
+    if problem:
+        raise SpecSyncError(f"The job is not a valid port ({problem})")
+    source_repo, number, sha = u["source_repo"], int(u["source_number"]), u["source_sha"]
+    full = f"{ORG}/{source_repo}"
+    code, out, err = gh(["api", f"repos/{full}/pulls/{number}"], source_token, check=False)
+    if code == 0:
+        info = json.loads(out or "{}")
+        description = f"# {clean_title(info.get('title'))}\n\n"
+        if info.get("author_association") in TRUSTED_ASSOCIATIONS:
+            description += f"{(info.get('body') or '').strip()}\n"
+        else:
+            # Its author could have changed the description after it merged; the diff can't change.
+            description += ("The description is left out because the pull request's author isn't a member of the "
+                            "organisation. Work from the diff and the source.\n")
+    else:
+        description = f"Not available: {err.strip()[:200]}\n"
+    (ctx / "source-pr.md").write_text(description)
+    code, diff, err = gh(["pr", "diff", str(number), "--repo", full], source_token, check=False)
+    if code != 0:
+        raise SpecSyncError(f"Could not read the diff of {full}#{number}: {err.strip()[:200]}")
+    (ctx / "source.diff").write_text(diff)
+    source_dir = ctx / "source"
+    source_dir.mkdir(parents=True, exist_ok=True)
+    git(["init", "--quiet"], source_dir)
+    git(["fetch", "--quiet", "--depth", "1", f"{GIT_BASE}/{full}.git", sha], source_dir, source_token)
+    git(["checkout", "--quiet", "FETCH_HEAD"], source_dir)
+
+    existing_pr = "There is no open pull request yet."
+    previous_summary = section(pr["body"], "What changed") if pr else ""
+    if pr:
+        existing_pr = "An open pull request already ports this change. Keep its work and finish it."
+        if previous_summary:
+            (ctx / "previous-summary.md").write_text(previous_summary + "\n")
+            existing_pr += (f" Its current summary is in `{ctx}/previous-summary.md`. Your `summary.md` replaces "
+                            "it, so describe the whole pull request.")
+    values = {
+        "repo": repo,
+        "ctx": str(ctx),
+        "default_branch": default,
+        "branch": u["branch"],
+        "source_repo": source_repo,
+        "source_number": str(number),
+        "source_title": clean_title(u["source_title"]),
+        "kind_note": port_kind_note(u),
+        "existing_pr": existing_pr,
+        "conflict_note": (
+            f"Merging `{default}` into this branch left conflicts. Resolve every conflict marker first and "
+            "`git add` the resolved files, but do not commit." if conflict else ""
+        ),
+        "repo_note": PORT_SDK_NOTE.format(ctx=ctx),
+    }
+    (ctx / "TASK.md").write_text(render_task(template, values))
+    return {"repo": repo, "default": default, "base": base, "default_sha": default_sha, "pr": pr,
+            "conflict": conflict, "previous": read_marker(pr["body"], PR_MARKER) if pr else {}, "unit": u}
+
+
 def now_utc():
     return dt.datetime.now(dt.UTC).strftime("%Y-%m-%d %H:%M UTC")
 
@@ -1860,6 +2255,7 @@ def main(argv=None):
     p.add_argument("--ctx", required=True)
     p.add_argument("--state-dir", required=True)
     p.add_argument("--template", required=True)
+    p.add_argument("--port-template", default="", help="the prompt template for port jobs")
 
     p = sub.add_parser("package")
     p.add_argument("--unit", required=True, help="the matrix entry as JSON")
@@ -1886,6 +2282,7 @@ def main(argv=None):
     p.add_argument("--matrix", help="the plan's matrix as JSON; with --results-dir, marks the jobs that succeeded")
     p.add_argument("--settled", default="{}", help="the plan's settled tags as JSON")
     p.add_argument("--results-dir", help="the publish jobs' job-result.json files")
+    p.add_argument("--ports", default="{}", help="the plan's ports output as JSON: new sources and the scan cursor")
     p.add_argument("--run-url", required=True)
 
     p = sub.add_parser("status")
@@ -1931,10 +2328,24 @@ def main(argv=None):
                 else:
                     print("::warning::No token could read the SDK repositories, so open spec-sync PRs that are "
                           "behind the spec are not refreshed in this run.")
+            port_units, ports = [], {}
+            if sync_due and not backfill and not args.scope.strip() and not args.from_tag.strip():
+                if not latest_tag(api_tags):
+                    print("::warning::There is no api-reference tag for the port jobs' steps, so no changes are "
+                          "ported this run.")
+                elif token:
+                    records, cursor = load_ports(args.state_dir)
+                    scanned, moved = scan_merged(SDK_REPOS, token, cursor, now_iso())
+                    port_units, new = plan_ports(records, scanned, repos=args.repos,
+                                                 api_tag=latest_tag(api_tags))
+                    ports = {"cursor": moved, "new": new}
+                else:
+                    print("::warning::No token could read the SDK repositories, so no changes are ported this run.")
             result = plan(load_records(args.state_dir, "pending"), from_tag=args.from_tag.strip(),
                           scope=args.scope.strip(), repos=args.repos, latest_api_tag=latest_tag(api_tags),
                           sync_due=sync_due, api_tags=api_tags if args.api_tags_file else None,
-                          open_prs=open_prs, backfill=backfill, manifests=manifests, specs=specs)
+                          open_prs=open_prs, backfill=backfill, manifests=manifests, specs=specs,
+                          port_units=port_units)
             for warning in result.get("skipped", []):
                 print(f"::warning::{warning}")
             if result.get("report"):
@@ -1943,20 +2354,31 @@ def main(argv=None):
                 if summary_file:
                     with open(summary_file, "a") as handle:
                         handle.write(result["report"])
+            # The finish job also records new port sources and the scan cursor.
+            result["mark_processed"] = bool(result["mark_processed"] or ports or port_units)
             for key in ("has_work", "mark_processed"):
                 write_output(key, str(result[key]).lower())
+            write_output("ports", ports)
             write_output("tags", result["tags"])
             write_output("settled", result["settled"])
             write_output("matrix", result["matrix"])
             write_output("repos", sorted({i["repo"] for i in result["matrix"]["include"]}))
             print(result.get("reason") or f"Planned {len(result['matrix']['include'])} jobs: "
-                  + "; ".join(f"{i['repo']} {i['branch']} {i['base_tag']}..{i['spec_tag']}"
+                  + "; ".join(f"{i['repo']} {i['branch']} "
+                              + (f"(port of {i['source_repo']}#{i['source_number']})" if i["kind"] == PORT_KIND
+                                 else f"{i['base_tag']}..{i['spec_tag']}")
                               + (" (refresh)" if i.get("refresh") else "") for i in result["matrix"]["include"]))
         elif args.command == "prepare":
             u = json.loads(args.unit)
+            template = Path(args.template)
+            if u.get("kind") == PORT_KIND:
+                if not args.port_template:
+                    raise SpecSyncError("A port job needs --port-template")
+                template = Path(args.port_template)
             state = prepare(u=u, repo=u["repo"], workdir=args.workdir, ctx=args.ctx, state_dir=args.state_dir,
-                            template=Path(args.template).read_text(), token=os.environ["REPO_TOKEN"],
-                            read_token=os.environ.get("READ_TOKEN", ""))
+                            template=template.read_text(), token=os.environ["REPO_TOKEN"],
+                            read_token=os.environ.get("READ_TOKEN", ""),
+                            source_token=os.environ.get("SOURCE_TOKEN", ""))
             write_output("base", state["base"])
             write_output("default_sha", state["default_sha"])
         elif args.command == "package":
@@ -1980,6 +2402,11 @@ def main(argv=None):
                         print(f"{repo} synced {', '.join(done[repo])}")
             moved = mark_processed(args.state_dir, done, now_utc(), args.run_url)
             print(f"Processed by every repository: {', '.join(moved) or 'nothing new'}")
+            ports = json.loads(args.ports or "{}")
+            if ports and not args.tags:
+                finished = mark_ports(args.state_dir, ports, json.loads(args.matrix or '{"include": []}'),
+                                      results, now_utc(), args.run_url)
+                print(f"Ported to every other SDK: {', '.join(finished) or 'nothing new'}")
         elif args.command == "status":
             token = os.environ["APP_TOKEN"]
             issue_token = os.environ["ISSUE_TOKEN"]
@@ -1994,7 +2421,8 @@ def main(argv=None):
             issue = find_status_issue(repo_full, issue_token)
             previous = read_marker(issue["body"], ISSUE_MARKER).get("runs", {}) if issue else {}
             now = now_utc()
-            runs = update_last_runs(previous, [r for r in results if r.get("repo")],
+            # Port jobs don't change an SDK's spec-sync status.
+            runs = update_last_runs(previous, [r for r in results if r.get("repo") and r.get("kind") != PORT_KIND],
                                     json.loads(args.planned_repos), args.run_url, now, args.sync_result)
             processed = load_records(args.state_dir, "processed")
             pending = load_records(args.state_dir, "pending")

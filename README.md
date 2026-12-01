@@ -135,6 +135,22 @@ The `spec-sync` and `breaking` labels must exist in every target repository, inc
 
 Merge order: smileid-sdk-rust#2 and #3, and smileid-sdk-fixtures#1, before the Bedrock variables are set. Merge this workflow before lambda#5217, or lambda's dispatches are lost until a `from_tag` run.
 
+## Port SDK changes to the other SDKs
+
+A change made by hand in one V3 SDK, such as a bug fix or new validation, should reach the other six. Each daily spec-sync run ports these changes, in the same workflow:
+
+1. The plan job looks for PRs merged into each SDK's default branch since its last look. The first run only records where to start, so nothing from before it is ported.
+2. It skips PRs labelled `spec-sync`, `parity-port`, `parity:skip`, `release` or `dependencies`, PRs a bot opened, dependency updates, and PRs that change no library source, such as test, docs or CI changes.
+3. For up to three source PRs a run, oldest first, there is one job per other SDK. Claude gets the source PR's diff and the source SDK as merged, with a read-only token for that repository. It also gets the PR's description when its author is a member or collaborator: anyone else could edit it after it merged. It makes the same change the target SDK's way, or changes nothing if the SDK already behaves that way or the change doesn't apply.
+4. The publish job checks and pushes the change as for a sync. It opens a draft PR on `parity-port/<sdk>-<number>`, labelled `parity-port`, and `breaking` too when the source PR was. So a breaking change made in one SDK reaches every other SDK as a `breaking` PR, and the release train can release the major version together.
+5. The finish job records, in the `spec-sync-state` branch (`state/ports/`), which SDKs have taken each source PR. An SDK whose job failed is tried again the next day. After three failed runs the workflow gives up on that SDK and warns in the run log, so one stuck port can't hold up the others.
+
+The hourly status job marks green port PRs ready, as it does spec-sync PRs, and closes ones that no longer change anything. Port PRs record no spec tag, so a new spec never moves them back to draft. A port PR that conflicts with the default branch later needs a person.
+
+Because ports run as jobs in this workflow, they share its concurrency group: they never run at the same time as another sync, and each port has its own branch. Port PRs carry the `parity-port` label, so they are never ported back.
+
+To keep a PR from being ported, label it `parity:skip` before the next daily run. The `parity-port` and `parity:skip` labels must exist in all seven SDK repositories.
+
 ## Check that each SDK covers the whole spec
 
 spec-sync only sees the changes between two spec tags. An operation that was already in the spec when an SDK started syncing never shows up in a diff, so nothing noticed that Enhanced KYC sync, address, phone and Smile Links were missing from every SDK.
