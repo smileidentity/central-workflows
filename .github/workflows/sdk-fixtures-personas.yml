@@ -392,3 +392,5 @@ jobs:
     with:
       failed: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
       team: team:sdk
+    secrets:
+      slack-webhook-url: ${{ secrets.SDK_ALERTS_SLACK_WEBHOOK_URL }}

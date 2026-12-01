@@ -33,7 +33,7 @@ name: SDK spec sync
 # clones the SDK again, checks the patch and pushes it.
 on:
   schedule:
-    - cron: '0 6 * * *' # daily sync; keep in step with SYNC_CRON and the concurrency group below (tests/test_workflows.py checks)
+    - cron: '0 6 * * *' # daily sync; keep in step with SYNC_CRON, the concurrency group and the report job below (tests/test_workflows.py checks)
     - cron: '30 * * * *' # hourly: mark green PRs ready and update the status issue
   workflow_dispatch:
     inputs:
@@ -736,6 +736,8 @@ jobs:
           ISSUE_TOKEN: ${{ github.token }}
           REPOS: ${{ needs.publish.result != 'skipped' && needs.plan.outputs.repos || '[]' }}
           SYNC_RESULT: ${{ needs.sync.result == 'success' && needs.publish.result || needs.sync.result }}
+          # Posts when the "needs a person" issue opens or closes, and when a port is given up.
+          SLACK_WEBHOOK_URL: ${{ secrets.SDK_ALERTS_SLACK_WEBHOOK_URL }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           state="$RUNNER_TEMP/state"
@@ -756,6 +758,22 @@ jobs:
           python3 scripts/spec_sync/spec_sync.py status --state-dir "$state" --results-dir "$RUNNER_TEMP/results" \
             --planned-repos "$REPOS" --sync-result "$SYNC_RESULT" --run-url "$RUN_URL" \
             --body-file "$RUNNER_TEMP/status-issue.md" --api-tags-file "$tags"
+
+  # A failed daily or manual run opens (or comments on) an issue here, and the next
+  # passing one closes it. Hourly runs don't report: they skip the sync jobs, so
+  # they would close the issue without retrying anything, and a failing status job
+  # would post to Slack every hour. See "Report scheduled run status" in the README.
+  report:
+    needs: [plan, sync, publish, finish, status]
+    if: ${{ !cancelled() && (github.event_name != 'schedule' || github.event.schedule == '0 6 * * *') }}
+    permissions:
+      issues: write
+    uses: ./.github/workflows/scheduled-run-status.yml
+    with:
+      failed: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+      team: team:sdk
+    secrets:
+      slack-webhook-url: ${{ secrets.SDK_ALERTS_SLACK_WEBHOOK_URL }}
 
   # GitHub turns off a public repository's scheduled workflows after 60 days with
   # no repository activity. Enabling a workflow through the API restarts that
