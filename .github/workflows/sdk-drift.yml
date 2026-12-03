@@ -8,9 +8,10 @@ name: SDK drift check
 # has the rules. A failed run opens a red-lane:sdk-drift issue and posts to
 # Slack; the next passing run closes it.
 #
-# It only reads. The run summary names operation IDs and header names from the
-# public spec, never method names or reasons from the files, because two SDKs
-# are private and this repository's summaries are public.
+# It only reads. Some SDK repositories are private and this repository's run
+# summaries are public. The summary shows each SDK's spec_tag and whether it
+# supports each operation and header, which the published packages show anyway,
+# but never method names or reasons from the files.
 on:
   schedule:
     - cron: '17 2 * * *' # nightly, so a failure is waiting at the start of the working day
@@ -48,7 +49,7 @@ jobs:
       - name: Compare the SDKs
         env:
           READ_TOKEN: ${{ steps.read-token.outputs.token }}
-          # api-reference is public, so this run's own token can read its tag dates.
+          # api-reference is public, so this run's own token can read its release dates.
           API_TOKEN: ${{ github.token }}
         run: python3 scripts/spec_sync/sdk_drift.py --summary "$GITHUB_STEP_SUMMARY"
 

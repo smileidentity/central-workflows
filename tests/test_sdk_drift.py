@@ -65,40 +65,58 @@ class StateTest(unittest.TestCase):
         self.assertEqual(d.state(m, "v3PhoneVerification"), "no")
         self.assertEqual(d.state(m, "v3AddressVerification"), "never")
         self.assertEqual(d.state(m, "submitBasicKycSync"), "missing")
+        # The backfill parity table in spec_sync still shows a left-out entry as no.
+        self.assertEqual(s.parity_cell(m, "submitBasicKycSync"), "no")
+        self.assertEqual(s.parity_cell(None, "submitBasicKycSync"), "no file")
 
 
 class TagLagTest(unittest.TestCase):
     def test_level_sdks_pass(self):
-        self.assertEqual(d.tag_lag(level(), RELEASES, DATES, NOW), ([], []))
+        self.assertEqual(d.tag_lag(level(), d.release_tags(RELEASES), DATES, NOW), ([], []))
 
     def test_an_sdk_within_the_grace_period_is_a_note(self):
-        problems, notes = d.tag_lag(level(go=coverage("v3.15.0")), RELEASES, DATES, NOW)
+        problems, notes = d.tag_lag(level(go=coverage("v3.15.0")), d.release_tags(RELEASES), DATES, NOW)
         self.assertEqual(problems, [])
         self.assertEqual(notes, ["go is on `v3.15.0`, behind `v3.20.0`. It has been behind since `v3.20.0` was "
-                                 "tagged 2.0 days ago. It has 5.0 days left to catch up."])
+                                 "released 2.0 days ago. It has 5.0 days left to catch up."])
 
     def test_the_clock_starts_at_the_first_release_after_the_sdks_tag(self):
         # v3.20.0 is only 2 days old, but go has been behind since v3.15.0, 9 days ago.
-        problems, notes = d.tag_lag(level(go=coverage("v3.10.0")), RELEASES, DATES, NOW)
+        problems, notes = d.tag_lag(level(go=coverage("v3.10.0")), d.release_tags(RELEASES), DATES, NOW)
         self.assertEqual(notes, [])
         self.assertEqual(len(problems), 1)
-        self.assertIn("go is on `v3.10.0`, behind `v3.20.0`. It has been behind since `v3.15.0` was tagged "
+        self.assertIn("go is on `v3.10.0`, behind `v3.20.0`. It has been behind since `v3.15.0` was released "
                       "9.0 days ago, more than the 7-day grace period.", problems[0])
 
+    def test_exactly_the_grace_period_still_passes(self):
+        dates = {"v3.20.0": NOW - dt.timedelta(days=7)}
+        problems, notes = d.tag_lag(level(go=coverage("v3.15.0")), d.release_tags(RELEASES), dates, NOW)
+        self.assertEqual(problems, [])
+        self.assertIn("It has 0.0 days left", notes[0])
+        problems, _ = d.tag_lag(level(go=coverage("v3.15.0")), d.release_tags(RELEASES),
+                                {"v3.20.0": NOW - dt.timedelta(days=7, seconds=1)}, NOW)
+        self.assertEqual(len(problems), 1)
+
+    def test_only_the_first_release_after_each_lagging_sdk_is_needed(self):
+        found = level(go=coverage("v3.10.0"), java=coverage("v3.15.0"), js=None, php={"spec_tag": "main"})
+        self.assertEqual(d.first_releases_after(found, d.release_tags(RELEASES)),
+                         {"smileid-sdk-go": "v3.15.0", "smileid-sdk-java": "v3.20.0"})
+
     def test_grace_days_can_be_changed(self):
-        problems, _ = d.tag_lag(level(go=coverage("v3.15.0")), RELEASES, DATES, NOW, grace_days=1)
+        problems, _ = d.tag_lag(level(go=coverage("v3.15.0")), d.release_tags(RELEASES), DATES, NOW, grace_days=1)
         self.assertIn("more than the 1-day grace period", problems[0])
 
     def test_an_unknown_date_fails(self):
-        problems, _ = d.tag_lag(level(go=coverage("v3.15.0")), RELEASES, {}, NOW)
-        self.assertIn("the date of `v3.20.0` couldn't be read", problems[0])
+        problems, _ = d.tag_lag(level(go=coverage("v3.15.0")), d.release_tags(RELEASES), {}, NOW)
+        self.assertIn("the release date of "
+                      "`v3.20.0` couldn't be read", problems[0])
 
     def test_unreadable_files_and_bad_tags_are_left_to_check_files(self):
         found = level(go=None, java={"spec_tag": "main"})
-        self.assertEqual(d.tag_lag(found, RELEASES, DATES, NOW), ([], []))
+        self.assertEqual(d.tag_lag(found, d.release_tags(RELEASES), DATES, NOW), ([], []))
 
     def test_no_release_tags(self):
-        self.assertEqual(d.tag_lag(level(), ["sdk-notified/v3.1.0"], {}, NOW),
+        self.assertEqual(d.tag_lag(level(), d.release_tags(["sdk-notified/v3.1.0"]), {}, NOW),
                          (["Could not find any api-reference release tags."], []))
 
 
@@ -158,6 +176,23 @@ class ParityDriftTest(unittest.TestCase):
         rows = d.parity_drift(found, SPECS)
         self.assertEqual([r["id"] for r in rows], ["operation submitBasicKycSync"])
 
+    def test_header_names_match_without_case_across_spec_versions(self):
+        # The older spec spells the header in lower case; both files expose it.
+        old = copy.deepcopy(OLD_SPEC)
+        headers = old["paths"]["/v3/basic_kyc/sync"]["post"]["responses"]["200"]["headers"]
+        headers["smileid-job-id"] = headers.pop("SmileID-Job-ID")
+        specs = {"v3.10.0": old, "v3.20.0": NEW_SPEC}
+        go = coverage("v3.10.0")
+        sync = go["operations"]["submitBasicKycSync"]["response_headers"]
+        sync["smileid-job-id"] = sync.pop("SmileID-Job-ID")
+        self.assertEqual(d.parity_drift(level(go=go), specs), [])
+        # One row for the header, whatever the spelling, when one SDK doesn't expose it.
+        sync["smileid-job-id"] = {"unsupported": "No."}
+        (row,) = d.parity_drift(level(go=go), specs)
+        self.assertEqual(row["id"].lower(), "header submitbasickycsync smileid-job-id")
+        self.assertEqual(row["states"]["smileid-sdk-go"], "no")
+        self.assertEqual(len(row["states"]), 7)
+
     def test_unreadable_sdks_are_left_out(self):
         self.assertEqual(d.parity_drift(level(go=None, java=coverage("v3.99.0")), SPECS), [])
 
@@ -187,8 +222,34 @@ class ReportTest(unittest.TestCase):
         self.assertNotIn("phone.verify", text)
 
 
+class RetryTest(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(d.time, "sleep")
+        self.sleep = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_tries_three_times_then_gives_up(self):
+        read = mock.Mock(return_value=None)
+        self.assertIsNone(d.retry(read))
+        self.assertEqual(read.call_count, 3)
+        self.assertEqual([c.args[0] for c in self.sleep.call_args_list], list(d.RETRY_DELAYS))
+
+    def test_stops_at_the_first_answer(self):
+        read = mock.Mock(side_effect=[None, s.SpecSyncError("502"), {"ok": 1}])
+        self.assertEqual(d.retry(read), {"ok": 1})
+        read = mock.Mock(return_value=[])
+        self.assertEqual(d.retry(read), [])
+        self.assertEqual(read.call_count, 1)
+
+    def test_raises_after_the_last_error(self):
+        read = mock.Mock(side_effect=s.SpecSyncError("down"))
+        with self.assertRaises(s.SpecSyncError):
+            d.retry(read)
+        self.assertEqual(read.call_count, 3)
+
+
 class MainTest(unittest.TestCase):
-    def run_main(self, manifests, dates=None):
+    def run_main(self, manifests, dates=None, tags_error=None):
         dates = {"v3.15.0": "2026-12-01T00:00:00Z", "v3.20.0": "2026-12-08T00:00:00Z"} if dates is None else dates
         tags = "".join(f"abc\trefs/tags/{t}\n" for t in RELEASES)
         calls = []
@@ -202,11 +263,13 @@ class MainTest(unittest.TestCase):
                 mock.patch.dict("os.environ", {"READ_TOKEN": "reader", "API_TOKEN": "public"}), \
                 mock.patch.object(s, "fetch_manifest", lambda repo, token: manifests[repo]), \
                 mock.patch.object(s, "fetch_spec", lambda tag: SPECS.get(tag)), \
-                mock.patch.object(s, "run", return_value=tags), \
+                mock.patch.object(s, "run", return_value=tags, side_effect=tags_error) as run, \
+                mock.patch.object(d.time, "sleep"), \
                 mock.patch.object(s, "gh", fake_gh), \
                 mock.patch("builtins.print") as printed:
             summary = Path(tmp) / "summary.md"
             code = d.main(["--summary", str(summary)], now=NOW)
+            self.run_calls = run.call_args_list
             return code, summary.read_text(), printed, calls
 
     def test_passes_when_level(self):
@@ -218,16 +281,37 @@ class MainTest(unittest.TestCase):
     def test_fails_on_lag_and_reads_dates_with_the_public_token(self):
         code, summary, printed, calls = self.run_main(level(go=coverage("v3.10.0")))
         self.assertEqual(code, 1)
-        self.assertIn("behind since `v3.15.0` was tagged 9.0 days ago", summary)
+        self.assertIn("behind since `v3.15.0` was released 9.0 days ago", summary)
         self.assertEqual({token for _, token in calls}, {"public"})
-        self.assertEqual(sorted(a[1] for a, _ in calls), ["repos/smileidentity/api-reference/commits/v3.15.0",
-                                                          "repos/smileidentity/api-reference/commits/v3.20.0"])
+        # Only the first release after go's tag is needed, not every later one.
+        self.assertEqual([a[1] for a, _ in calls], ["repos/smileidentity/api-reference/commits/v3.15.0"])
+        self.assertEqual(self.run_calls[0].args[0][-1], "https://github.com/smileidentity/api-reference.git")
         printed.assert_any_call("::error::SDK drift found. See the job summary.")
 
     def test_fails_when_a_date_cant_be_read(self):
         code, summary, _, _ = self.run_main(level(go=coverage("v3.15.0")), dates={})
         self.assertEqual(code, 1)
         self.assertIn("couldn't be read", summary)
+
+    def test_a_date_is_retried_then_fails(self):
+        code, summary, _, calls = self.run_main(level(go=coverage("v3.15.0")), dates={})
+        self.assertEqual(len(calls), 3)
+
+    def test_a_malformed_date_fails_with_a_warning(self):
+        code, summary, printed, calls = self.run_main(level(go=coverage("v3.15.0")), dates={"v3.20.0": "yesterday"})
+        self.assertEqual(code, 1)
+        self.assertIn("release date of `v3.20.0` couldn't be read", summary)
+        printed.assert_any_call("::warning::The date of v3.20.0 is not an ISO 8601 date: 'yesterday'")
+
+    def test_a_failed_tag_listing_is_reported(self):
+        code, summary, printed, _ = self.run_main(level(), tags_error=s.SpecSyncError("git ls-remote failed (128)"))
+        self.assertEqual(code, 1)
+        self.assertEqual(len(self.run_calls), 3)
+        self.assertIn("### Could not check", summary)
+        self.assertIn("- Could not list the api-reference tags: git ls-remote failed (128)", summary)
+        # The rest of the summary is still there.
+        self.assertIn("Newest api-reference release: `unknown`", summary)
+        self.assertIn("| rust | `v3.20.0` |", summary)
 
     def test_fails_when_a_file_is_missing(self):
         code, summary, _, _ = self.run_main(level(go=None))
