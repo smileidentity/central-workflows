@@ -11,6 +11,11 @@ name: SDK release train
 # jobs, which never run SDK code, push the change and open or update one release
 # PR per SDK.
 #
+# The plan job also runs every hour. Then it plans only on-merge SDKs and any SDK
+# whose release PR in the open batch is behind its default branch. Branch
+# protection won't merge a PR that is behind, so the train rebuilds it through
+# the same bump and publish jobs, rather than waiting for the next daily run.
+#
 # Every hour, the land job merges the newest batch of release PRs once every PR
 # in it is approved and all its checks pass, and pushes a v* tag on each merged
 # release PR that has none. Each SDK's release.yml publishes from the tag. The
@@ -24,7 +29,7 @@ name: SDK release train
 on:
   schedule:
     - cron: '0 7 * * *' # daily: open or update release PRs; keep in step with PLAN_CRON
-    - cron: '45 * * * *' # hourly: merge an approved batch and push tags
+    - cron: '45 * * * *' # hourly: rebuild release PRs that are behind, merge an approved batch and push tags
   workflow_dispatch:
     inputs:
       repos:
@@ -44,8 +49,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Runs on every run: the hourly runs rebuild release PRs that are behind.
   plan:
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 7 * * *' || vars.SDK_RELEASE_CADENCE == 'on-merge' || contains(vars.SDK_RELEASE_CADENCE_OVERRIDES, 'on-merge')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:

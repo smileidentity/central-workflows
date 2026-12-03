@@ -247,14 +247,22 @@ def plan(sdks, *, cadences, today, daily_run, manual, repos=""):
     """Choose the SDKs to release and the shared version.
 
     sdks maps each repository to {"tags": [...], "changelog": text,
-    "breaking_prs": [...], "open_versions": [...]}; open_versions are the
-    versions of the train's open release PRs. A repository that couldn't be
-    read is missing. Returns {"version", "part", "units": [...], "skipped": {repo: reason},
-    "held": {repo: reason}}; held SDKs, also in skipped, need a person.
+    "breaking_prs": [...], "open_versions": [...], "behind_versions": [...]};
+    open_versions are the versions of the train's open release PRs, and
+    behind_versions those of them built on an older commit than the default
+    branch. A repository that couldn't be read is missing. Returns {"version",
+    "part", "units": [...], "skipped": {repo: reason}, "held": {repo: reason}};
+    held SDKs, also in skipped, need a person.
 
     While a batch is still landing, its version is the one to build on: an SDK
     whose PR in it is still open is planned at that version again, so a merge
     and tag in one SDK doesn't push the others up a whole version.
+
+    An SDK whose PR in that batch is behind its default branch is planned on
+    any run, whatever its cadence, so the batch isn't stuck until the SDK is
+    next due. Branch protection won't merge a PR that is behind. Such an SDK
+    only rebuilds at the batch's version: when its new changes need a bigger
+    bump, it waits until its cadence is due, so it never leaves the batch alone.
     """
     chosen = select_repos(repos) if manual else list(SDK_REPOS)
     current = [v for v in (latest_release(info["tags"]) for info in sdks.values()) if v]
@@ -273,10 +281,12 @@ def plan(sdks, *, cadences, today, daily_run, manual, repos=""):
             skipped[repo] = "could not be read"
             continue
         cadence = cadences[repo]
-        if not manual and not is_due(cadence, today=today, daily_run=daily_run):
+        info = sdks[repo]
+        behind = bool(landing) and landing in info.get("behind_versions", [])
+        due = manual or is_due(cadence, today=today, daily_run=daily_run)
+        if not due and not behind:
             skipped[repo] = f"cadence is {cadence}, not due"
             continue
-        info = sdks[repo]
         notes = unreleased(info["changelog"])
         part = needed_part(notes, info["breaking_prs"])
         if part is None:
@@ -287,13 +297,18 @@ def plan(sdks, *, cadences, today, daily_run, manual, repos=""):
         # so new changes in it move the batch on rather than joining it.
         if landing and not mine:
             # An SDK with no release yet can take any version, so it joins the landing batch.
-            needs.append(landing)
+            need = landing
         else:
             own_base = mine if mine and landing and parse_version(mine) >= parse_version(landing) else base
             # Another SDK already released a new major, so any version after it is a
             # major for this one: its breaking PR catches it up rather than adding another.
             catch_up = part == "major" and is_major_for(own_base, mine)
-            needs.append(bump(own_base, needed_part(notes, []) if catch_up else part))
+            need = bump(own_base, needed_part(notes, []) if catch_up else part)
+        if not due and parse_version(need) > parse_version(landing):
+            skipped[repo] = (f"its v{landing} PR is behind main, but its new changes need v{need}, so it waits "
+                             f"until its cadence ({cadence}) is due")
+            continue
+        needs.append(need)
         parts.append(part)
         units.append({"repo": repo, "part": part, "current": mine, "breaking_prs": info["breaking_prs"]})
     held = {}
@@ -362,8 +377,28 @@ def fetch_sdk(repo, token, bot):
                                "--search", f"merged:>{since}", "--json", "number,title,url", "--limit", "100"], token)
                            or "[]")
         breaking = [{"number": p["number"], "title": p["title"], "url": p["url"]} for p in found]
-    open_versions = [pr_version(pr) for pr in open_release_prs(repo, token, bot) if pr_version(pr)]
-    return {"tags": tags, "changelog": changelog, "breaking_prs": breaking, "open_versions": open_versions}
+    prs = open_release_prs(repo, token, bot)
+    open_versions = [pr_version(pr) for pr in prs if pr_version(pr)]
+    head = run(["git", "ls-remote", f"{GIT_BASE}/{ORG}/{repo}.git", "HEAD"], env=git_auth_env(token)).split()
+    return {"tags": tags, "changelog": changelog, "breaking_prs": breaking, "open_versions": open_versions,
+            "behind_versions": behind_versions(prs, head[0] if head else "")}
+
+
+def behind_versions(prs, head):
+    """The versions of the train's release PRs built on an older commit than head, the default branch.
+
+    A PR with commits the train didn't push isn't listed: the publish job
+    won't rebuild over them, and a person has to sort it out.
+    """
+    if not head:
+        return []
+    found = []
+    for pr in prs:
+        marker = read_marker(pr.get("body"))
+        if (pr_version(pr) and marker.get("base_sha") and marker["base_sha"] != head
+                and marker.get("head_sha") and pr.get("headRefOid") == marker["head_sha"]):
+            found.append(pr_version(pr))
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -425,7 +460,8 @@ def render_pr_body(*, u, notes, base_sha, run_url, head_sha=""):
         ]
     lines += [
         "",
-        "A new commit on `main` before then makes the train rebuild this pull request, which dismisses approvals.",
+        "A new commit on `main` before then makes the train rebuild this pull request at the next hourly run. "
+        "That dismisses approvals, so approve it again.",
         "",
         "## Version",
         "",
@@ -688,6 +724,10 @@ def pr_version(pr):
     return version if VERSION_RE.match(version) else None
 
 
+# A blocker that needs a person: a new commit, such as the train's own rebuild, dismissed an approval.
+DISMISSED = "its approval was dismissed"
+
+
 def blockers(pr, version, bot):
     """Why a release PR can't merge yet; empty when it can."""
     problems = []
@@ -699,10 +739,12 @@ def blockers(pr, version, bot):
         problems.append("it is a draft")
     if pr.get("reviewDecision") != "APPROVED":
         problems.append("it is not approved")
+        if any((r.get("state") or "").upper() == "DISMISSED" for r in pr.get("latestReviews") or []):
+            problems.append(DISMISSED)
     checks = checks_state(pr.get("statusCheckRollup"))
     if checks != "success":
         problems.append(f"its checks are {checks}")
-    # BEHIND means main moved on: the next planned run rebuilds the PR.
+    # BEHIND means main moved on: the next hourly run rebuilds the PR.
     merge_state = (pr.get("mergeStateStatus") or "").upper()
     if merge_state not in ("CLEAN", "HAS_HOOKS"):
         problems.append(f"its merge state is {merge_state.lower() or 'unknown'}")
@@ -814,6 +856,9 @@ def attention_items(report):
     for repo, why in report.get("waiting", {}).items():
         if any("checks are failure" in w for w in why) and not report.get("major"):
             items.append(f"{urls[repo]}: its checks are failing, so the v{version} batch can't merge.")
+        if DISMISSED in why and not report.get("major"):
+            items.append(f"{urls[repo]}: its approval was dismissed, usually because the train rebuilt it on the "
+                         f"latest main. Approve it again so the v{version} batch can merge.")
     for repo, why in report.get("held", {}).items():
         items.append(f"{short(repo)}: its unreleased changes are held, because {why}. Merge its breaking PR, "
                      "or decide how this SDK should release.")
@@ -882,7 +927,7 @@ def land(token, now, bot, repos=None):
         try:
             out = gh(["pr", "list", "--repo", f"{ORG}/{repo}", "--label", LABEL, "--state", "open", "--json",
                       "number,url,title,body,headRefName,headRefOid,isDraft,isCrossRepository,reviewDecision,"
-                      "mergeStateStatus,statusCheckRollup,author", "--limit", "20"], token)
+                      "mergeStateStatus,statusCheckRollup,author,latestReviews", "--limit", "20"], token)
             # A person's release PR, such as one cut by hand, never joins a batch.
             prs_by_repo[repo] = [pr for pr in json.loads(out or "[]") if not pr.get("isCrossRepository", True)
                                  and pr_version(pr) and by_train(pr, bot)]
