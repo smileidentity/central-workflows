@@ -1,0 +1,67 @@
+name: SDK drift check
+
+# Once a night, check that the seven V3 SDKs are level with each other and with
+# the API spec. It reads each SDK's spec-coverage.json from its default branch
+# and fails when an SDK's spec_tag has been behind the newest api-reference
+# release for more than the grace period, or when an operation or response
+# header is supported in some SDKs but not others. scripts/spec_sync/sdk_drift.py
+# has the rules. A failed run opens a red-lane:sdk-drift issue and posts to
+# Slack; the next passing run closes it.
+#
+# It only reads. The run summary names operation IDs and header names from the
+# public spec, never method names or reasons from the files, because two SDKs
+# are private and this repository's summaries are public.
+on:
+  schedule:
+    - cron: '17 2 * * *' # nightly, so a failure is waiting at the start of the working day
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sdk-drift
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # Read only, on the seven SDKs: smileid-sdk-rust is private. If the
+      # secrets aren't set this step fails, so the report job raises an alert
+      # instead of closing one.
+      - id: read-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.SPEC_SYNC_READER_CLIENT_ID }}
+          private-key: ${{ secrets.SPEC_SYNC_READER_PRIVATE_KEY }}
+          owner: smileidentity
+          repositories: smileid-sdk-go,smileid-sdk-java,smileid-sdk-js,smileid-sdk-php,smileid-sdk-python,smileid-sdk-ruby,smileid-sdk-rust
+          permission-contents: read
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare the SDKs
+        env:
+          READ_TOKEN: ${{ steps.read-token.outputs.token }}
+          # api-reference is public, so this run's own token can read its tag dates.
+          API_TOKEN: ${{ github.token }}
+        run: python3 scripts/spec_sync/sdk_drift.py --summary "$GITHUB_STEP_SUMMARY"
+
+  # Opens an issue labelled red-lane:sdk-drift while the check fails, and closes
+  # it when it passes. See "Report scheduled run status" in the README.
+  report:
+    needs: [check]
+    if: ${{ !cancelled() }}
+    permissions:
+      issues: write
+    uses: ./.github/workflows/scheduled-run-status.yml
+    with:
+      failed: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+      team: team:sdk
+    secrets:
+      slack-webhook-url: ${{ secrets.SDK_ALERTS_SLACK_WEBHOOK_URL }}
