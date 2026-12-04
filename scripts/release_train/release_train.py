@@ -247,14 +247,24 @@ def plan(sdks, *, cadences, today, daily_run, manual, repos=""):
     """Choose the SDKs to release and the shared version.
 
     sdks maps each repository to {"tags": [...], "changelog": text,
-    "breaking_prs": [...], "open_versions": [...]}; open_versions are the
-    versions of the train's open release PRs. A repository that couldn't be
-    read is missing. Returns {"version", "part", "units": [...], "skipped": {repo: reason},
-    "held": {repo: reason}}; held SDKs, also in skipped, need a person.
+    "breaking_prs": [...], "open_versions": [...], "behind_versions": [...]};
+    open_versions are the versions of the train's open release PRs, and
+    behind_versions those of them built on an older commit than the default
+    branch. A repository that couldn't be read is missing. Returns {"version",
+    "part", "units": [...], "skipped": {repo: reason}, "held": {repo: reason},
+    "left_behind": {repo: reason}}. Held and left-behind SDKs are also in
+    skipped, and need a person.
 
     While a batch is still landing, its version is the one to build on: an SDK
     whose PR in it is still open is planned at that version again, so a merge
     and tag in one SDK doesn't push the others up a whole version.
+
+    An SDK whose PR in that batch is behind its default branch is planned on
+    any run, whatever its cadence, so the batch isn't stuck until the SDK is
+    next due. Branch protection won't merge a PR that is behind. Such an SDK
+    only rebuilds at the batch's version. When this run's version is another
+    one, because of its own new changes or another SDK's, it is left behind
+    until its cadence is due, so it never moves the batch on outside its cadence.
     """
     chosen = select_repos(repos) if manual else list(SDK_REPOS)
     current = [v for v in (latest_release(info["tags"]) for info in sdks.values()) if v]
@@ -266,6 +276,8 @@ def plan(sdks, *, cadences, today, daily_run, manual, repos=""):
     below = [v for v in current if not landing or parse_version(v) < parse_version(landing)]
     base = max(below or current, key=parse_version)
     units, parts, needs, skipped = [], [], [], {}
+    # SDKs planned only because their PR is behind, with their cadence.
+    not_due = {}
     for repo in SDK_REPOS:
         if repo not in chosen:
             continue
@@ -273,10 +285,12 @@ def plan(sdks, *, cadences, today, daily_run, manual, repos=""):
             skipped[repo] = "could not be read"
             continue
         cadence = cadences[repo]
-        if not manual and not is_due(cadence, today=today, daily_run=daily_run):
+        info = sdks[repo]
+        behind = bool(landing) and landing in info.get("behind_versions", [])
+        due = manual or is_due(cadence, today=today, daily_run=daily_run)
+        if not due and not behind:
             skipped[repo] = f"cadence is {cadence}, not due"
             continue
-        info = sdks[repo]
         notes = unreleased(info["changelog"])
         part = needed_part(notes, info["breaking_prs"])
         if part is None:
@@ -287,34 +301,79 @@ def plan(sdks, *, cadences, today, daily_run, manual, repos=""):
         # so new changes in it move the batch on rather than joining it.
         if landing and not mine:
             # An SDK with no release yet can take any version, so it joins the landing batch.
-            needs.append(landing)
+            need = landing
         else:
             own_base = mine if mine and landing and parse_version(mine) >= parse_version(landing) else base
             # Another SDK already released a new major, so any version after it is a
             # major for this one: its breaking PR catches it up rather than adding another.
             catch_up = part == "major" and is_major_for(own_base, mine)
-            needs.append(bump(own_base, needed_part(notes, []) if catch_up else part))
+            need = bump(own_base, needed_part(notes, []) if catch_up else part)
+        if not due:
+            not_due[repo] = cadence
+        needs.append(need)
         parts.append(part)
         units.append({"repo": repo, "part": part, "current": mine, "breaking_prs": info["breaking_prs"]})
-    held = {}
-    version = shared_version(needs, landing)
+
+    def drop(repos_to_drop, reasons):
+        for i in reversed([i for i, u in enumerate(units) if u["repo"] in repos_to_drop]):
+            del units[i], needs[i], parts[i]
+        reasons.update(repos_to_drop)
+        return shared_version(needs, landing)
+
+    def leave_behind(version):
+        # An SDK that isn't due only rebuilds at the batch's version, never moving it on.
+        if not version or version == landing:
+            return version
+        # First the ones whose own changes need more than the batch's version.
+        # Without them, the others may fit the batch and can still be rebuilt.
+        own = {u["repo"]: left_behind_reason(landing, n, not_due[u["repo"]])
+               for u, n in zip(units, needs) if u["repo"] in not_due and parse_version(n) > parse_version(landing)}
+        if own:
+            version = drop(own, left_behind)
+            if not version or version == landing:
+                return version
+        # A due SDK moves the batch on, so the rest can't rebuild at its version either.
+        behind = {u["repo"]: left_behind_reason(landing, version, not_due[u["repo"]])
+                  for u in units if u["repo"] in not_due}
+        return drop(behind, left_behind) if behind else version
+
+    held, left_behind = {}, {}
+    version = leave_behind(shared_version(needs, landing))
     # Each SDK's release check refuses a major with no breaking PR of its own, so
     # an SDK the shared version would take to a new major without one waits. It
     # also can't hold the version up for the others: work it out again without it.
-    for u in list(units):
-        if version and is_major_for(version, u["current"]) and not u["breaking_prs"]:
-            held[u["repo"]] = (f"v{version} would be a major release for it, but no PR labelled "
-                               f"{BREAKING_LABEL} has merged since v{u['current']}")
-            i = units.index(u)
-            del units[i], needs[i], parts[i]
-    if held:
-        version = shared_version(needs, landing)
+    to_hold = {u["repo"]: (f"v{version} would be a major release for it, but no PR labelled "
+                           f"{BREAKING_LABEL} has merged since v{u['current']}")
+               for u in units if version and is_major_for(version, u["current"]) and not u["breaking_prs"]}
+    if to_hold:
+        version = leave_behind(drop(to_hold, held))
     skipped.update(held)
+    skipped.update(left_behind)
+    # Whether left_behind covers every SDK. If it doesn't, the land job can't tell a
+    # left-behind PR that was fixed from one this run never looked at.
+    complete = set(chosen) == set(SDK_REPOS) and all(repo in sdks for repo in SDK_REPOS)
+    result = {"version": "", "part": "", "units": [], "skipped": skipped, "held": held, "left_behind": left_behind,
+              "complete": complete}
     if not units:
-        return {"version": "", "part": "", "units": [], "skipped": skipped, "held": held}
+        return result
     for u in units:
         u["version"] = version
-    return {"version": version, "part": highest_part(parts), "units": units, "skipped": skipped, "held": held}
+    return {**result, "version": version, "part": highest_part(parts), "units": units}
+
+
+def left_behind_reason(landing, version, cadence):
+    """Why an SDK's release PR stays behind its default branch, and what a person can do.
+
+    The advice is a manual run with no repos, so the whole batch moves on
+    together, not this SDK alone.
+    """
+    reason = (f"its v{landing} release PR is behind main, and rebuilding it now would take it to v{version}, "
+              f"so the v{landing} batch can't merge. ")
+    if cadence == "manual":
+        return reason + ("Its cadence is manual, so the train won't rebuild it on its own: start a manual release "
+                         "train run, leaving repos empty.")
+    return reason + (f"The train rebuilds it when its cadence ({cadence}) is next due. To do it sooner, start a "
+                     "manual release train run, leaving repos empty.")
 
 
 def shared_version(needs, landing):
@@ -345,15 +404,32 @@ def landing_version(sdks):
     return max(found, key=parse_version) if found else None
 
 
-def fetch_sdk(repo, token, bot):
-    """Tags, CHANGELOG.md on the default branch, and breaking PRs since the last tag."""
-    tags = [line.split("refs/tags/", 1)[1] for line in
-            run(["git", "ls-remote", "--tags", "--refs", f"{GIT_BASE}/{ORG}/{repo}.git"],
-                env=git_auth_env(token)).splitlines() if "refs/tags/" in line]
+def fetch_sdk(repo, token, bot, *, behind=False, notes=True):
+    """What plan() needs to know about an SDK.
+
+    That is its tags, the versions of the train's open release PRs and, with
+    behind, those built on an older commit than the default branch. With notes,
+    or when a PR is behind, it also reads CHANGELOG.md on the default branch and
+    the breaking PRs since the last tag. Without them, the changelog is empty,
+    which is fine for an SDK the run won't release: plan() skips it first.
+    """
+    refs = run(["git", "ls-remote", f"{GIT_BASE}/{ORG}/{repo}.git", *(["HEAD"] if behind else []), "refs/tags/*"],
+               env=git_auth_env(token))
+    pairs = [line.split("\t", 1) for line in refs.splitlines() if "\t" in line]
+    # Annotated tags are listed twice; the peeled copy ends in ^{}.
+    tags = [ref.removeprefix("refs/tags/") for _, ref in pairs
+            if ref.startswith("refs/tags/") and not ref.endswith("^{}")]
+    head = next((sha for sha, ref in pairs if ref == "HEAD"), "")
+    prs = open_release_prs(repo, token, bot)
+    versions = [v for v in (pr_version(pr) for pr in prs) if v]
+    behind_list = behind_versions(prs, head) if behind else []
+    info = {"tags": tags, "changelog": "", "breaking_prs": [], "open_versions": versions,
+            "behind_versions": behind_list}
+    if not notes and not behind_list:
+        return info
     content = json.loads(gh(["api", f"repos/{ORG}/{repo}/contents/CHANGELOG.md"], token))
-    changelog = base64.b64decode(content["content"]).decode()
+    info["changelog"] = base64.b64decode(content["content"]).decode()
     latest = latest_release(tags)
-    breaking = []
     if latest:
         # The commit date of the last release; a PR labelled breaking that merged
         # after it is unreleased. Each SDK's release check repeats this exactly.
@@ -361,9 +437,41 @@ def fetch_sdk(repo, token, bot):
         found = json.loads(gh(["pr", "list", "--repo", f"{ORG}/{repo}", "--state", "merged", "--label", BREAKING_LABEL,
                                "--search", f"merged:>{since}", "--json", "number,title,url", "--limit", "100"], token)
                            or "[]")
-        breaking = [{"number": p["number"], "title": p["title"], "url": p["url"]} for p in found]
-    open_versions = [pr_version(pr) for pr in open_release_prs(repo, token, bot) if pr_version(pr)]
-    return {"tags": tags, "changelog": changelog, "breaking_prs": breaking, "open_versions": open_versions}
+        info["breaking_prs"] = [{"number": p["number"], "title": p["title"], "url": p["url"]} for p in found]
+    return info
+
+
+def fetch_for_plan(token, bot, cadences, *, today, daily_run, manual):
+    """Read every SDK for a scheduled or manual plan. An SDK that can't be read is missing.
+
+    The changelog and breaking PRs are read only for an SDK this run may
+    release, or whose release PR is behind: an hourly run has no use for the rest.
+    """
+    sdks = {}
+    for repo in SDK_REPOS:
+        notes = manual or is_due(cadences[repo], today=today, daily_run=daily_run)
+        try:
+            sdks[repo] = fetch_sdk(repo, token, bot, behind=True, notes=notes)
+        except TrainError as e:
+            print(f"::warning::Could not read {repo}, so it isn't released in this run: {e}")
+    return sdks
+
+
+def behind_versions(prs, head):
+    """The versions of the train's release PRs built on an older commit than head, the default branch.
+
+    A PR with commits the train didn't push isn't listed: the publish job
+    won't rebuild over them, and a person has to sort it out.
+    """
+    if not head:
+        return []
+    found = []
+    for pr in prs:
+        version, marker = pr_version(pr), read_marker(pr.get("body"))
+        if (version and marker.get("base_sha") and marker["base_sha"] != head
+                and marker.get("head_sha") and pr.get("headRefOid") == marker["head_sha"]):
+            found.append(version)
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -425,7 +533,9 @@ def render_pr_body(*, u, notes, base_sha, run_url, head_sha=""):
         ]
     lines += [
         "",
-        "A new commit on `main` before then makes the train rebuild this pull request, which dismisses approvals.",
+        "A new commit on `main` makes the train rebuild this pull request, usually at the next hourly run, and that "
+        "dismisses approvals. If the commit needs a bigger version, the train rebuilds it when this SDK's cadence is "
+        "next due. Approve it again once it is rebuilt.",
         "",
         "## Version",
         "",
@@ -540,7 +650,14 @@ def publish(*, u, bundle, workdir, token, bot_name, bot_email, run_url, reviewer
     This job holds the write token, so it never runs the SDK's code: only git
     and gh, on a clone whose .git/config nothing else has touched. Leaves an
     open release PR alone when it is already at this version and built on the
-    current default branch, so its approvals are kept.
+    current default branch, so its approvals are kept. When it rebuilds an open
+    release PR, which dismisses its approvals, it asks the reviewers again.
+
+    When the default branch has moved since the bump job ran, the patch is out
+    of date and nothing is pushed. If there's an open release PR at this
+    version, it's skipped, not failed: the next hourly run rebuilds it, as it's
+    behind. If there isn't, it fails, because nothing would try again until
+    the SDK is next due, and the batch could land without it.
     """
     repo, version = u["repo"], u["version"]
     full = f"{ORG}/{repo}"
@@ -548,11 +665,16 @@ def publish(*, u, bundle, workdir, token, bot_name, bot_email, run_url, reviewer
     meta, patch = read_bundle(bundle, u)
     clone_sdk(repo, workdir, token)
     base_sha = git(["rev-parse", "HEAD"], cwd=workdir).strip()
-    if base_sha != meta["base_sha"]:
-        raise TrainError(f"{repo}: the default branch moved after the bump job ran, so nothing was pushed. "
-                         "The next run bumps it again.")
     existing = open_release_prs(repo, token, bot_name)
     current = next((pr for pr in existing if pr["headRefName"] == branch), None)
+    if base_sha != meta["base_sha"]:
+        if not current:
+            raise TrainError(f"{repo}: the default branch moved after the bump job ran, so nothing was pushed, and "
+                             f"there's no open v{version} release PR for a later run to rebuild. Start a manual "
+                             "release train run, leaving repos empty.")
+        print(f"::warning::{repo}: the default branch moved after the bump job ran, so nothing was pushed. The next "
+              f"hourly run rebuilds {current['url']}, as it's behind.")
+        return {"repo": repo, "status": "skipped", "url": current["url"]}
     if current:
         marker = read_marker(current.get("body"))
         if marker.get("base_sha") == base_sha and marker.get("version") == version:
@@ -597,7 +719,7 @@ def publish(*, u, bundle, workdir, token, bot_name, bot_email, run_url, reviewer
                 raise TrainError(f"{e} The PR's branch now has a commit its description doesn't record, so later "
                                  f"runs will refuse it: close {current['url']}. ({err.strip()[-300:]})") from e
             raise
-        url, status = current["url"], "updated"
+        url, number, status = current["url"], current["number"], "updated"
     else:
         try:
             url = gh(["pr", "create", "--repo", full, "--base", default_branch(repo, token), "--head", branch,
@@ -610,13 +732,13 @@ def publish(*, u, bundle, workdir, token, bot_name, bot_email, run_url, reviewer
                 raise TrainError(f"{e} The {branch} branch is still there and blocks the next run: delete it by "
                                  f"hand. ({err.strip()[-300:]})") from e
             raise
-        status = "opened"
-        number = url.rstrip("/").rsplit("/", 1)[-1]
-        for reviewer in reviewers:
-            code, _, err = gh(["api", "-X", "POST", f"repos/{full}/pulls/{number}/requested_reviewers",
-                               "-f", f"reviewers[]={reviewer}"], token, check=False)
-            if code != 0:
-                print(f"::warning::Could not ask {reviewer} to review {url}: {err.strip()[-300:]}")
+        number, status = url.rstrip("/").rsplit("/", 1)[-1], "opened"
+    # A rebuild dismisses approvals, so ask again: GitHub tells the reviewers.
+    for reviewer in reviewers:
+        code, _, err = gh(["api", "-X", "POST", f"repos/{full}/pulls/{number}/requested_reviewers",
+                           "-f", f"reviewers[]={reviewer}"], token, check=False)
+        if code != 0:
+            print(f"::warning::Could not ask {reviewer} to review {url}: {err.strip()[-300:]}")
     # A release PR for an older version is out of date: this one replaces it.
     for pr in existing:
         if pr["headRefName"] != branch:
@@ -688,6 +810,10 @@ def pr_version(pr):
     return version if VERSION_RE.match(version) else None
 
 
+# Blockers that attention_items() looks for.
+CHECKS_FAILING = "its checks are failure"
+
+
 def blockers(pr, version, bot):
     """Why a release PR can't merge yet; empty when it can."""
     problems = []
@@ -700,9 +826,12 @@ def blockers(pr, version, bot):
     if pr.get("reviewDecision") != "APPROVED":
         problems.append("it is not approved")
     checks = checks_state(pr.get("statusCheckRollup"))
-    if checks != "success":
+    if checks == "failure":
+        problems.append(CHECKS_FAILING)
+    elif checks != "success":
         problems.append(f"its checks are {checks}")
-    # BEHIND means main moved on: the next planned run rebuilds the PR.
+    # BEHIND means main moved on. Each hourly run rebuilds the PR at the batch's
+    # version, or the plan job reports it as left behind (see attention_items).
     merge_state = (pr.get("mergeStateStatus") or "").upper()
     if merge_state not in ("CLEAN", "HAS_HOOKS"):
         problems.append(f"its merge state is {merge_state.lower() or 'unknown'}")
@@ -804,16 +933,25 @@ ATTENTION_TITLE = "SDK release needs a person"
 
 
 def attention_items(report):
-    """What only a person can fix. Waiting for an approval is normal and isn't listed."""
+    """What only a person can fix. Waiting for an approval is normal and isn't listed.
+
+    report["left_behind"] comes from this run's plan job: release PRs behind
+    main that the train won't rebuild until a later run.
+    """
     version, urls = report.get("version"), report.get("urls", {})
     items = []
     if report.get("major"):
         for repo, url in urls.items():
             items.append(f"{url}: v{version} is a major release. Review it, then merge it yourself; "
                          "the train pushes the tag.")
-    for repo, why in report.get("waiting", {}).items():
-        if any("checks are failure" in w for w in why) and not report.get("major"):
-            items.append(f"{urls[repo]}: its checks are failing, so the v{version} batch can't merge.")
+    else:
+        for repo, why in report.get("waiting", {}).items():
+            if CHECKS_FAILING in why:
+                items.append(f"{urls[repo]}: its checks are failing, so the v{version} batch can't merge.")
+    # Only a PR still in the newest batch: one this run's publish replaced is no longer in the way.
+    for repo, why in report.get("left_behind", {}).items():
+        if repo in urls:
+            items.append(f"{urls[repo]}: {why}")
     for repo, why in report.get("held", {}).items():
         items.append(f"{short(repo)}: its unreleased changes are held, because {why}. Merge its breaking PR, "
                      "or decide how this SDK should release.")
@@ -822,6 +960,20 @@ def attention_items(report):
     for repo, errors in report.get("tag_failed", {}).items():
         items += [f"{short(repo)}: {e}" for e in errors]
     return items
+
+
+def read_left_behind(text):
+    """The plan job's left_behind output, or None when it's unknown.
+
+    It's unknown when the plan failed, didn't plan every SDK or wrote something else.
+    """
+    try:
+        value = json.loads(text or "null")
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    return {repo: why for repo, why in value.items() if repo in SDK_REPOS and isinstance(why, str)}
 
 
 def render_attention(items, run_url):
@@ -848,8 +1000,12 @@ def post_slack(webhook, text):
         print(f"::warning::Could not post to Slack: {type(e).__name__}")
 
 
-def sync_attention_issue(repo_full, token, items, run_url, webhook=""):
-    """Open, rewrite or close the issue. Slack hears only when it opens or closes."""
+def sync_attention_issue(repo_full, token, items, run_url, webhook="", keep_open=False):
+    """Open, rewrite or close the issue. Slack hears only when it opens or closes.
+
+    keep_open leaves an open issue open when items is empty: this run couldn't
+    see everything, so an item missing from it may not be fixed.
+    """
     found = json.loads(gh(["issue", "list", "--repo", repo_full, "--label", ATTENTION_LABEL, "--state", "open",
                            "--json", "number,url,body", "--limit", "5"], token) or "[]")
     issue = found[0] if found else None
@@ -867,6 +1023,10 @@ def sync_attention_issue(repo_full, token, items, run_url, webhook=""):
         print(f"::warning::An SDK release needs a person: {url}")
         post_slack(webhook, f"An SDK release needs a person: {url}\n" + "\n".join(f"- {i}" for i in items))
         return "opened"
+    if issue and keep_open:
+        print("::warning::The plan job's list of release PRs left behind is missing, so the attention issue stays "
+              "open until a run can check everything.")
+        return "open"
     if issue:
         gh(["issue", "close", str(issue["number"]), "--repo", repo_full, "--comment",
             f"Nothing needs a person any more, as of {run_url}."], token)
@@ -1011,17 +1171,17 @@ def main(argv=None):
                                  "are the train's. Check the bot-slug step's app-slug output.")
             cadences = parse_cadence(args.cadence or "manual", args.overrides)
             manual = args.event == "workflow_dispatch"
-            sdks = {}
-            for repo in SDK_REPOS:
-                try:
-                    sdks[repo] = fetch_sdk(repo, token, bot)
-                except TrainError as e:
-                    print(f"::warning::Could not read {repo}, so it isn't released in this run: {e}")
-            result = plan(sdks, cadences=cadences, today=now.date(), daily_run=args.daily_run == "true",
+            daily_run = args.daily_run == "true"
+            sdks = fetch_for_plan(token, bot, cadences, today=now.date(), daily_run=daily_run, manual=manual)
+            result = plan(sdks, cadences=cadences, today=now.date(), daily_run=daily_run,
                           manual=manual, repos=args.repos)
             write_summary(render_plan_summary(result, cadences))
             write_output("has_work", "true" if result["units"] else "false")
             write_output("matrix", json.dumps({"include": result["units"]}, separators=(",", ":")))
+            # For the land job's alert: release PRs this run left behind main. Left out
+            # when some SDK wasn't planned, so the land job knows the list is incomplete.
+            if result["complete"]:
+                write_output("left_behind", json.dumps(result["left_behind"], separators=(",", ":")))
         elif args.command == "clone":
             u = json.loads(args.unit)
             clone_sdk(u["repo"], args.workdir, os.environ.get("READ_TOKEN", ""))
@@ -1049,6 +1209,8 @@ def main(argv=None):
                 raise TrainError("RELEASE_TRAIN_BOT has no app slug, so no release PR would count as the train's "
                                  "own. Check the write-token step's app-slug output.")
             report = land(os.environ["WRITE_TOKEN"], now, bot)
+            left_behind = read_left_behind(os.environ.get("LEFT_BEHIND", ""))
+            report["left_behind"] = left_behind or {}
             lines = ["## Release train: merge and tag", ""]
             if report.get("version"):
                 if report.get("merged"):
@@ -1067,7 +1229,8 @@ def main(argv=None):
                 lines += ["", "Needs a person:", *[f"- {i}" for i in items]]
             write_summary("\n".join(lines) + "\n")
             sync_attention_issue(os.environ["GITHUB_REPOSITORY"], os.environ["ISSUE_TOKEN"], items,
-                                 os.environ.get("RUN_URL", ""), os.environ.get("SLACK_WEBHOOK_URL", ""))
+                                 os.environ.get("RUN_URL", ""), os.environ.get("SLACK_WEBHOOK_URL", ""),
+                                 keep_open=left_behind is None)
     except TrainError as e:
         print(f"::error::{e}")
         return 1

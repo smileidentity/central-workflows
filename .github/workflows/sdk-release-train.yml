@@ -11,20 +11,29 @@ name: SDK release train
 # jobs, which never run SDK code, push the change and open or update one release
 # PR per SDK.
 #
+# The plan job also runs every hour. On the hourly runs, it plans only on-merge
+# SDKs and any SDK whose release PR in the open batch is behind its default
+# branch. Branch protection won't merge a PR that is behind, so the train
+# rebuilds it through the same bump and publish jobs, at the batch's version,
+# rather than waiting for the next daily run. A rebuild dismisses approvals, so
+# the publish job asks SDK_RELEASE_REVIEWERS to review again. A PR that would
+# need a new version stays behind until its SDK is next due.
+#
 # Every hour, the land job merges the newest batch of release PRs once every PR
 # in it is approved and all its checks pass, and pushes a v* tag on each merged
 # release PR that has none. Each SDK's release.yml publishes from the tag. The
 # train never merges a major release; a person does, and the train then tags it.
 #
 # Alerts: while a release needs a person (a major release, failing checks on a
-# release PR, or a merge or tag the train couldn't do), the land job keeps one
+# release PR, a release PR left behind main until its SDK is next due, or a
+# merge or tag the train couldn't do), the land job keeps one
 # "SDK release needs a person" issue open here. A failed run opens a red-lane
 # issue through scheduled-run-status.yml. Both post to Slack when
 # SDK_ALERTS_SLACK_WEBHOOK_URL is set.
 on:
   schedule:
     - cron: '0 7 * * *' # daily: open or update release PRs; keep in step with PLAN_CRON
-    - cron: '45 * * * *' # hourly: merge an approved batch and push tags
+    - cron: '45 * * * *' # hourly: rebuild release PRs that are behind, merge an approved batch and push tags
   workflow_dispatch:
     inputs:
       repos:
@@ -44,13 +53,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Runs on every run: the hourly runs rebuild release PRs that are behind.
   plan:
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 7 * * *' || vars.SDK_RELEASE_CADENCE == 'on-merge' || contains(vars.SDK_RELEASE_CADENCE_OVERRIDES, 'on-merge')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       has_work: ${{ steps.plan.outputs.has_work }}
       matrix: ${{ steps.plan.outputs.matrix }}
+      left_behind: ${{ steps.plan.outputs.left_behind }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -294,6 +304,9 @@ jobs:
         env:
           WRITE_TOKEN: ${{ steps.write-token.outputs.token }}
           ISSUE_TOKEN: ${{ github.token }}
+          # Release PRs the plan job left behind main, for the alert issue. Empty when the plan failed or
+          # didn't plan every SDK; the issue then stays open.
+          LEFT_BEHIND: ${{ needs.plan.outputs.left_behind }}
           # Only release PRs this bot opened are merged or tagged.
           RELEASE_TRAIN_BOT: ${{ steps.write-token.outputs.app-slug }}[bot]
           SLACK_WEBHOOK_URL: ${{ secrets.SDK_ALERTS_SLACK_WEBHOOK_URL }}
