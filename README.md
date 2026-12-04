@@ -214,6 +214,8 @@ The clock for the first check starts when the first release after the SDK's own 
 
 Operations and headers are compared only between SDKs whose spec, at their own `spec_tag`, has them. So an SDK that hasn't synced a new release yet is left to the first check, and isn't reported for every operation the release added. A header is compared only between SDKs that support its operation. An operation or header that no SDK supports isn't drift. One that some SDKs support and others mark `"backfill": false` is: the check fails until the SDKs agree.
 
+This is on purpose. The SDKs offer the same operations, so a deliberate difference between them needs a team decision, not one SDK's PR. If the team decides an operation or header shouldn't be offered, mark it `"backfill": false` with the same reason in every SDK. Otherwise, add it to every SDK.
+
 The run summary has each SDK's `spec_tag`, what is behind, and a table of each operation or header that differs, with yes, no, never or missing for each SDK. Some SDK repositories are private and this repository's run summaries are public. The summary shows each SDK's `spec_tag` and whether it supports each operation and header, which the published packages show anyway. It never quotes method names or reasons from the files.
 
 Each network read is tried 3 times, a few seconds apart. If a file, spec or release date still can't be read, the run fails rather than passing without checking. The summary says what couldn't be checked: make sure the `SPEC_SYNC_READER` app can read the SDK and that its `spec-coverage.json` is valid, then run the workflow again.
