@@ -304,7 +304,8 @@ jobs:
         env:
           WRITE_TOKEN: ${{ steps.write-token.outputs.token }}
           ISSUE_TOKEN: ${{ github.token }}
-          # Release PRs the plan job left behind main, for the alert issue. Empty when the plan failed.
+          # Release PRs the plan job left behind main, for the alert issue. Empty when the plan failed or
+          # didn't plan every SDK; the issue then stays open.
           LEFT_BEHIND: ${{ needs.plan.outputs.left_behind }}
           # Only release PRs this bot opened are merged or tagged.
           RELEASE_TRAIN_BOT: ${{ steps.write-token.outputs.app-slug }}[bot]

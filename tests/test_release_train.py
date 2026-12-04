@@ -299,6 +299,65 @@ class PlanTest(unittest.TestCase):
         self.assertIn("would take it to v13.3.0", result["left_behind"]["smileid-sdk-rust"])
         self.assertIn("cadence (weekly)", result["skipped"]["smileid-sdk-rust"])
 
+    def test_only_the_prs_that_need_more_are_left_behind(self):
+        # Go, Ruby and Rust are in a 13.2.1 batch, and Ruby and Rust are behind. Rust's new commit
+        # added a feature, but Ruby's only fixed something, so Ruby still fits the batch.
+        sdks = {repo: sdk("13.2.0") for repo in t.SDK_REPOS}
+        sdks["smileid-sdk-go"] = sdk("13.2.0", "Fixed", open_versions=["13.2.1"])
+        sdks["smileid-sdk-ruby"] = sdk("13.2.0", "Fixed", open_versions=["13.2.1"], behind_versions=["13.2.1"])
+        sdks["smileid-sdk-rust"] = sdk("13.2.0", "Added", open_versions=["13.2.1"], behind_versions=["13.2.1"])
+        result = self.plan(sdks, daily_run=False)
+        self.assertEqual(result["version"], "13.2.1")
+        self.assertEqual([(u["repo"], u["version"]) for u in result["units"]], [("smileid-sdk-ruby", "13.2.1")])
+        self.assertEqual(list(result["left_behind"]), ["smileid-sdk-rust"])
+        self.assertIn("would take it to v13.3.0", result["left_behind"]["smileid-sdk-rust"])
+
+    def test_a_pr_whose_changes_need_less_than_the_batch_is_rebuilt_at_the_batch(self):
+        # A 13.3.0 batch: Ruby's new commit only fixed something, so it rebuilds at 13.3.0, while
+        # Rust's breaking change can't.
+        sdks = {repo: sdk("13.2.0") for repo in t.SDK_REPOS}
+        sdks["smileid-sdk-go"] = sdk("13.2.0", "Added", open_versions=["13.3.0"])
+        sdks["smileid-sdk-ruby"] = sdk("13.2.0", "Fixed", open_versions=["13.3.0"], behind_versions=["13.3.0"])
+        sdks["smileid-sdk-rust"] = sdk("13.2.0", "Added", breaking=[7], open_versions=["13.3.0"],
+                                       behind_versions=["13.3.0"])
+        result = self.plan(sdks, daily_run=False)
+        self.assertEqual(result["version"], "13.3.0")
+        self.assertEqual([(u["repo"], u["version"]) for u in result["units"]], [("smileid-sdk-ruby", "13.3.0")])
+        self.assertEqual(list(result["left_behind"]), ["smileid-sdk-rust"])
+        self.assertIn("would take it to v14.0.0", result["left_behind"]["smileid-sdk-rust"])
+
+    def test_a_due_sdk_moving_the_batch_on_leaves_every_pr_that_isnt_due(self):
+        # JS is on-merge and needs a minor, so even Ruby's fix can't rebuild at 13.2.1.
+        sdks = {repo: sdk("13.2.0") for repo in t.SDK_REPOS}
+        sdks["smileid-sdk-ruby"] = sdk("13.2.0", "Fixed", open_versions=["13.2.1"], behind_versions=["13.2.1"])
+        sdks["smileid-sdk-rust"] = sdk("13.2.0", "Added", open_versions=["13.2.1"], behind_versions=["13.2.1"])
+        sdks["smileid-sdk-js"] = sdk("13.2.0", "Added")
+        cadences = dict(DAILY, **{"smileid-sdk-js": "on-merge"})
+        result = self.plan(sdks, cadences=cadences, daily_run=False)
+        self.assertEqual([(u["repo"], u["version"]) for u in result["units"]], [("smileid-sdk-js", "13.3.0")])
+        self.assertEqual(sorted(result["left_behind"]), ["smileid-sdk-ruby", "smileid-sdk-rust"])
+
+    def test_a_plan_is_complete_only_when_it_saw_every_sdk(self):
+        sdks = {repo: sdk("13.2.0") for repo in t.SDK_REPOS}
+        self.assertTrue(self.plan(sdks)["complete"])
+        self.assertFalse(self.plan(sdks, manual=True, repos="go")["complete"])
+        del sdks["smileid-sdk-js"]
+        self.assertFalse(self.plan(sdks)["complete"])
+
+    def test_the_plan_command_leaves_out_an_incomplete_left_behind_list(self):
+        args = ["plan", "--cadence", "daily", "--overrides", "", "--repos", "", "--event", "schedule",
+                "--daily-run", "false"]
+        for sdks, written in (({repo: sdk("13.2.0") for repo in t.SDK_REPOS}, True),
+                              ({"smileid-sdk-go": sdk("13.2.0")}, False)):
+            with self.subTest(written=written):
+                outputs = {}
+                with mock.patch.dict(os.environ, {"RELEASE_TRAIN_BOT": BOT}), \
+                        mock.patch.object(t, "fetch_for_plan", lambda *a, **k: sdks), \
+                        mock.patch.object(t, "write_output", outputs.__setitem__), \
+                        mock.patch.object(t, "write_summary", lambda text: None):
+                    self.assertEqual(t.main(args), 0)
+                self.assertEqual("left_behind" in outputs, written)
+
     def test_a_manual_cadence_pr_left_behind_asks_for_a_manual_run(self):
         sdks = {repo: sdk("13.2.0") for repo in t.SDK_REPOS}
         sdks["smileid-sdk-rust"] = sdk("13.2.0", "Added", open_versions=["13.2.1"], behind_versions=["13.2.1"])
@@ -840,12 +899,25 @@ class PrepareTest(unittest.TestCase):
             self.prepare()
         self.assertEqual(self.remote("refs/heads/release/v13.3.0"), [])
 
-    def test_skips_when_main_moved_after_the_bump(self):
-        # Not a failure: the next hourly run rebuilds a PR that is behind.
+    def test_skips_when_main_moved_after_the_bump_and_a_pr_can_be_rebuilt(self):
+        # Not a failure: the next hourly run rebuilds the open PR, as it's behind.
+        self.open_prs = [release_pr(5, "13.3.0")]
         bundle = self.bump_job()
         (self.seed / "other.txt").write_text("new\n")
         self.push_seed("main moves")
-        self.assertEqual(self.publish_job(bundle)["status"], "skipped")
+        self.assertEqual(self.publish_job(bundle), {"repo": "smileid-sdk-go", "status": "skipped",
+                                                    "url": self.open_prs[0]["url"]})
+        self.assertEqual(self.remote("refs/heads/release/v13.3.0"), [])
+        self.assertEqual([c for c in self.gh_calls if c[:2] != ["pr", "list"]], [])
+
+    def test_fails_when_main_moved_after_the_bump_and_there_is_no_pr(self):
+        # Nothing would try again until the SDK is next due, so a person needs to know.
+        self.open_prs = [release_pr(5, "13.2.1")]
+        bundle = self.bump_job()
+        (self.seed / "other.txt").write_text("new\n")
+        self.push_seed("main moves")
+        with self.assertRaisesRegex(t.TrainError, "no open v13.3.0 release PR for a later run to rebuild"):
+            self.publish_job(bundle)
         self.assertEqual(self.remote("refs/heads/release/v13.3.0"), [])
         self.assertEqual([c for c in self.gh_calls if c[:2] != ["pr", "list"]], [])
 
@@ -967,17 +1039,28 @@ class AttentionTest(unittest.TestCase):
         synced = []
         env = {"RELEASE_TRAIN_BOT": BOT, "WRITE_TOKEN": "w", "ISSUE_TOKEN": "i", "GITHUB_REPOSITORY": "o/r",
                "LEFT_BEHIND": json.dumps({"smileid-sdk-rust": "its PR is behind."})}
-        with mock.patch.dict(os.environ, env), mock.patch.object(t, "land", lambda *a, **k: dict(report)), \
-                mock.patch.object(t, "sync_attention_issue", lambda repo, token, items, *a: synced.append(items)), \
-                mock.patch("builtins.print"):
-            self.assertEqual(t.main(["land"]), 0)
-        self.assertEqual(synced, [["https://github.com/smileidentity/x/pull/2: its PR is behind."]])
+        def sync(repo, token, items, *a, keep_open=False):
+            synced.append((items, keep_open))
+
+        for left_behind, expected in ((json.dumps({"smileid-sdk-rust": "its PR is behind."}),
+                                       (["https://github.com/smileidentity/x/pull/2: its PR is behind."], False)),
+                                      ("{}", ([], False)),
+                                      # The plan failed or didn't plan every SDK.
+                                      ("", ([], True))):
+            with self.subTest(left_behind=left_behind):
+                synced.clear()
+                with mock.patch.dict(os.environ, dict(env, LEFT_BEHIND=left_behind)), \
+                        mock.patch.object(t, "land", lambda *a, **k: dict(report)), \
+                        mock.patch.object(t, "sync_attention_issue", sync), mock.patch("builtins.print"):
+                    self.assertEqual(t.main(["land"]), 0)
+                self.assertEqual(synced, [expected])
 
     def test_read_left_behind(self):
         self.assertEqual(t.read_left_behind('{"smileid-sdk-rust":"why","nope":"x","smileid-sdk-go":1}'),
                          {"smileid-sdk-rust": "why"})
+        self.assertEqual(t.read_left_behind("{}"), {})
         for text in ("", "not json", "[]"):
-            self.assertEqual(t.read_left_behind(text), {})
+            self.assertIsNone(t.read_left_behind(text))
 
     def test_a_major_batch_is_listed_once_per_pr(self):
         prs = {"smileid-sdk-go": [release_pr(1, "14.0.0", checks=("FAILURE",))]}
@@ -1023,7 +1106,7 @@ class AttentionTest(unittest.TestCase):
 
 
 class AttentionIssueTest(unittest.TestCase):
-    def sync(self, items, open_issues, body=None):
+    def sync(self, items, open_issues, body=None, keep_open=False):
         calls, posts = [], []
 
         def fake(args, token, check=True, **kwargs):
@@ -1035,7 +1118,8 @@ class AttentionIssueTest(unittest.TestCase):
             return ""
 
         with mock.patch.object(t, "gh", fake), mock.patch.object(t, "post_slack", lambda w, text: posts.append(text)):
-            result = t.sync_attention_issue("smileidentity/central-workflows", "tok", items, RUN, "hook")
+            result = t.sync_attention_issue("smileidentity/central-workflows", "tok", items, RUN, "hook",
+                                            keep_open=keep_open)
         return result, [c[:2] for c in calls], posts
 
     def test_opens_once_and_posts_to_slack(self):
@@ -1059,6 +1143,13 @@ class AttentionIssueTest(unittest.TestCase):
         self.assertEqual(result, "closed")
         self.assertIn(["issue", "close"], calls)
         self.assertEqual(posts, ["Resolved: u"])
+
+    def test_stays_open_when_the_run_could_not_see_everything(self):
+        with mock.patch("builtins.print"):
+            result, calls, posts = self.sync([], [{"number": 9, "url": "u", "body": "x"}], keep_open=True)
+        self.assertEqual((result, posts), ("open", []))
+        self.assertNotIn(["issue", "close"], calls)
+        self.assertEqual(self.sync([], [], keep_open=True)[0], "none")
 
     def test_quiet_when_nothing_is_wrong(self):
         self.assertEqual(self.sync([], [])[0], "none")

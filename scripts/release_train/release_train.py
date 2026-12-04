@@ -324,6 +324,15 @@ def plan(sdks, *, cadences, today, daily_run, manual, repos=""):
         # An SDK that isn't due only rebuilds at the batch's version, never moving it on.
         if not version or version == landing:
             return version
+        # First the ones whose own changes need more than the batch's version.
+        # Without them, the others may fit the batch and can still be rebuilt.
+        own = {u["repo"]: left_behind_reason(landing, n, not_due[u["repo"]])
+               for u, n in zip(units, needs) if u["repo"] in not_due and parse_version(n) > parse_version(landing)}
+        if own:
+            version = drop(own, left_behind)
+            if not version or version == landing:
+                return version
+        # A due SDK moves the batch on, so the rest can't rebuild at its version either.
         behind = {u["repo"]: left_behind_reason(landing, version, not_due[u["repo"]])
                   for u in units if u["repo"] in not_due}
         return drop(behind, left_behind) if behind else version
@@ -340,7 +349,11 @@ def plan(sdks, *, cadences, today, daily_run, manual, repos=""):
         version = leave_behind(drop(to_hold, held))
     skipped.update(held)
     skipped.update(left_behind)
-    result = {"version": "", "part": "", "units": [], "skipped": skipped, "held": held, "left_behind": left_behind}
+    # Whether left_behind covers every SDK. If it doesn't, the land job can't tell a
+    # left-behind PR that was fixed from one this run never looked at.
+    complete = set(chosen) == set(SDK_REPOS) and all(repo in sdks for repo in SDK_REPOS)
+    result = {"version": "", "part": "", "units": [], "skipped": skipped, "held": held, "left_behind": left_behind,
+              "complete": complete}
     if not units:
         return result
     for u in units:
@@ -640,9 +653,11 @@ def publish(*, u, bundle, workdir, token, bot_name, bot_email, run_url, reviewer
     current default branch, so its approvals are kept. When it rebuilds an open
     release PR, which dismisses its approvals, it asks the reviewers again.
 
-    When the default branch has moved since the bump job ran, nothing is
-    pushed and the PR is skipped, not failed: the patch is out of date, and the
-    next hourly run rebuilds a PR that is behind.
+    When the default branch has moved since the bump job ran, the patch is out
+    of date and nothing is pushed. If there's an open release PR at this
+    version, it's skipped, not failed: the next hourly run rebuilds it, as it's
+    behind. If there isn't, it fails, because nothing would try again until
+    the SDK is next due, and the batch could land without it.
     """
     repo, version = u["repo"], u["version"]
     full = f"{ORG}/{repo}"
@@ -650,12 +665,16 @@ def publish(*, u, bundle, workdir, token, bot_name, bot_email, run_url, reviewer
     meta, patch = read_bundle(bundle, u)
     clone_sdk(repo, workdir, token)
     base_sha = git(["rev-parse", "HEAD"], cwd=workdir).strip()
-    if base_sha != meta["base_sha"]:
-        print(f"::warning::{repo}: the default branch moved after the bump job ran, so nothing was pushed. The next "
-              "hourly run rebuilds an open release PR that is behind; a new one waits for the SDK's next due run.")
-        return {"repo": repo, "status": "skipped", "url": ""}
     existing = open_release_prs(repo, token, bot_name)
     current = next((pr for pr in existing if pr["headRefName"] == branch), None)
+    if base_sha != meta["base_sha"]:
+        if not current:
+            raise TrainError(f"{repo}: the default branch moved after the bump job ran, so nothing was pushed, and "
+                             f"there's no open v{version} release PR for a later run to rebuild. Start a manual "
+                             "release train run, leaving repos empty.")
+        print(f"::warning::{repo}: the default branch moved after the bump job ran, so nothing was pushed. The next "
+              f"hourly run rebuilds {current['url']}, as it's behind.")
+        return {"repo": repo, "status": "skipped", "url": current["url"]}
     if current:
         marker = read_marker(current.get("body"))
         if marker.get("base_sha") == base_sha and marker.get("version") == version:
@@ -944,13 +963,16 @@ def attention_items(report):
 
 
 def read_left_behind(text):
-    """The plan job's left_behind output, or nothing when the plan didn't run or wrote something else."""
+    """The plan job's left_behind output, or None when it's unknown.
+
+    It's unknown when the plan failed, didn't plan every SDK or wrote something else.
+    """
     try:
-        value = json.loads(text or "{}")
+        value = json.loads(text or "null")
     except json.JSONDecodeError:
-        return {}
+        return None
     if not isinstance(value, dict):
-        return {}
+        return None
     return {repo: why for repo, why in value.items() if repo in SDK_REPOS and isinstance(why, str)}
 
 
@@ -978,8 +1000,12 @@ def post_slack(webhook, text):
         print(f"::warning::Could not post to Slack: {type(e).__name__}")
 
 
-def sync_attention_issue(repo_full, token, items, run_url, webhook=""):
-    """Open, rewrite or close the issue. Slack hears only when it opens or closes."""
+def sync_attention_issue(repo_full, token, items, run_url, webhook="", keep_open=False):
+    """Open, rewrite or close the issue. Slack hears only when it opens or closes.
+
+    keep_open leaves an open issue open when items is empty: this run couldn't
+    see everything, so an item missing from it may not be fixed.
+    """
     found = json.loads(gh(["issue", "list", "--repo", repo_full, "--label", ATTENTION_LABEL, "--state", "open",
                            "--json", "number,url,body", "--limit", "5"], token) or "[]")
     issue = found[0] if found else None
@@ -997,6 +1023,10 @@ def sync_attention_issue(repo_full, token, items, run_url, webhook=""):
         print(f"::warning::An SDK release needs a person: {url}")
         post_slack(webhook, f"An SDK release needs a person: {url}\n" + "\n".join(f"- {i}" for i in items))
         return "opened"
+    if issue and keep_open:
+        print("::warning::The plan job's list of release PRs left behind is missing, so the attention issue stays "
+              "open until a run can check everything.")
+        return "open"
     if issue:
         gh(["issue", "close", str(issue["number"]), "--repo", repo_full, "--comment",
             f"Nothing needs a person any more, as of {run_url}."], token)
@@ -1148,8 +1178,10 @@ def main(argv=None):
             write_summary(render_plan_summary(result, cadences))
             write_output("has_work", "true" if result["units"] else "false")
             write_output("matrix", json.dumps({"include": result["units"]}, separators=(",", ":")))
-            # For the land job's alert: release PRs this run left behind main.
-            write_output("left_behind", json.dumps(result["left_behind"], separators=(",", ":")))
+            # For the land job's alert: release PRs this run left behind main. Left out
+            # when some SDK wasn't planned, so the land job knows the list is incomplete.
+            if result["complete"]:
+                write_output("left_behind", json.dumps(result["left_behind"], separators=(",", ":")))
         elif args.command == "clone":
             u = json.loads(args.unit)
             clone_sdk(u["repo"], args.workdir, os.environ.get("READ_TOKEN", ""))
@@ -1177,7 +1209,8 @@ def main(argv=None):
                 raise TrainError("RELEASE_TRAIN_BOT has no app slug, so no release PR would count as the train's "
                                  "own. Check the write-token step's app-slug output.")
             report = land(os.environ["WRITE_TOKEN"], now, bot)
-            report["left_behind"] = read_left_behind(os.environ.get("LEFT_BEHIND", ""))
+            left_behind = read_left_behind(os.environ.get("LEFT_BEHIND", ""))
+            report["left_behind"] = left_behind or {}
             lines = ["## Release train: merge and tag", ""]
             if report.get("version"):
                 if report.get("merged"):
@@ -1196,7 +1229,8 @@ def main(argv=None):
                 lines += ["", "Needs a person:", *[f"- {i}" for i in items]]
             write_summary("\n".join(lines) + "\n")
             sync_attention_issue(os.environ["GITHUB_REPOSITORY"], os.environ["ISSUE_TOKEN"], items,
-                                 os.environ.get("RUN_URL", ""), os.environ.get("SLACK_WEBHOOK_URL", ""))
+                                 os.environ.get("RUN_URL", ""), os.environ.get("SLACK_WEBHOOK_URL", ""),
+                                 keep_open=left_behind is None)
     except TrainError as e:
         print(f"::error::{e}")
         return 1
