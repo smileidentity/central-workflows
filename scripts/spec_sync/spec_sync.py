@@ -459,12 +459,16 @@ def clean(text):
     return re.sub(r"[\r\n`|<>]+", " ", str(text)).strip()[:MAX_HINT]
 
 
-def parity_cell(manifest, operation, header=None):
+def parity_cell(manifest, operation, header=None, missing="no"):
+    """yes, never (marked "backfill": false) or no. An entry the file leaves out shows as `missing`."""
     if manifest is None:
         return "no file"
     if spec_coverage.supported_as(manifest, operation, header):
         return "yes"
-    if spec_coverage._excluded(spec_coverage.entry_for(manifest, operation, header)):
+    entry = spec_coverage.entry_for(manifest, operation, header)
+    if entry is None:
+        return missing
+    if spec_coverage._excluded(entry):
         return "never"
     return "no"
 

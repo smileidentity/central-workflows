@@ -7,6 +7,7 @@ Shared GitHub Actions workflows for Smile Identity's public and private reposito
 - `deploy-status.yml` records what each environment is running. After a deploy it updates a badge for that environment on the calling repository's `deploy-status` branch and, if given a Slack token and canvas, that environment's line on a shared Slack canvas.
 - `scheduled-run-status.yml` keeps one issue open while a scheduled workflow fails. A failed run opens the issue or comments on it, and the next passing run closes it. Given a Slack webhook, it posts each change to Slack too.
 - `sdk-spec-sync-record.yml` and `sdk-spec-sync.yml` keep the V3 server-side SDKs in step with the API spec. They run in this repository only; nothing calls them. See [Sync the SDKs with the API spec](#sync-the-sdks-with-the-api-spec).
+- `sdk-drift.yml` checks each night that the V3 SDKs are level with each other and with the API spec. It runs in this repository only. See [Check the SDKs for drift](#check-the-sdks-for-drift).
 - `sdk-release-train.yml` releases the V3 SDKs at one shared version. It runs in this repository only. See [Release the SDKs](#release-the-sdks).
 - `merge-safety.yml` sorts each PR into a risk class from its changed files and author, and shows it as a `merge-safety/<class>` label and a job summary. It is advisory and always passes.
 
@@ -120,7 +121,7 @@ To add what the SDKs are missing, run it by hand with `backfill` ticked. See [Ba
 
 Daily and manual syncs share one concurrency group, because two syncs at once would push to the same spec-sync branches. GitHub keeps only one waiting run in a group, so if you start a second manual run while another is still waiting, GitHub cancels the waiting one. The plan job adds a notice for any run that was cancelled before it started in the last day. Run it again if it is still needed. To avoid this, wait for a manual run to start before starting another.
 
-GitHub turns off scheduled workflows in a public repository after 60 days with no activity. Each scheduled run of `sdk-spec-sync.yml` enables `sdk-spec-sync.yml`, `sdk-fixtures-personas.yml` and `pr-hygiene.yml` through the API, which restarts that count. It leaves alone a workflow that a person turned off. It only writes to the run's log. `tests/test_workflows.py` checks that every scheduled workflow is in its list.
+GitHub turns off scheduled workflows in a public repository after 60 days with no activity. Each scheduled run of `sdk-spec-sync.yml` enables `sdk-spec-sync.yml`, `sdk-fixtures-personas.yml`, `pr-hygiene.yml`, `sdk-release-train.yml` and `sdk-drift.yml` through the API, which restarts that count. It leaves alone a workflow that a person turned off. It only writes to the run's log. `tests/test_workflows.py` checks that every scheduled workflow is in its list.
 
 Claude runs on Smile ID's Amazon Bedrock account, so there is no Anthropic API key. The sync job swaps GitHub's OIDC token for AWS credentials that last 3 hours and can only call Claude.
 
@@ -198,6 +199,30 @@ Run `SDK spec sync` by hand with `backfill` ticked to have Claude add everything
 - Claude gets the list, with how the other SDKs expose each item as a guide to naming. It works like any other spec-sync job: no write token, and the publish job checks and pushes the change. The publish job runs the coverage check, and lists as a gap anything still unsupported, an added operation whose headers are still unsupported, and anything Claude marked `"backfill": false`. Only a maintainer decides that.
 - A backfill PR that falls behind the newest spec is refreshed like a scoped PR. The refresh leaves `spec-coverage.json` to the rolling PR.
 - The PR opens as a draft and the hourly status job marks it ready once its checks pass, so a maintainer reviews and approves it like any other. Only PRs `SMILE_GHA_BOT` opened count, matched as `gh` shows an app (`app/<slug>`, flagged as a bot), because anyone who can edit a PR can write its state marker. A person's PR with the `spec-sync` label is never refreshed, marked ready, moved to draft or closed, and the publish job won't push to a branch a person's PR uses.
+
+## Check the SDKs for drift
+
+Each SDK's own checks compare its `spec-coverage.json` with the spec at its own `spec_tag`. They don't notice an SDK whose file is correct but old, or one SDK marking an operation unsupported while the other six support it.
+
+`sdk-drift.yml` runs at 02:17 UTC each night, and can be run by hand. It reads all seven files from each SDK's default branch, with a read-only `SPEC_SYNC_READER` token for the seven SDKs, and the spec at each file's `spec_tag`. It fails when:
+
+- an SDK's `spec_tag` has been behind the newest api-reference release tag for more than 7 days
+- an operation is supported in some SDKs but unsupported or missing in others
+- a response header is exposed in some SDKs but not in others
+
+The clock for the first check starts when the first release after the SDK's own `spec_tag` came out, not the newest one. A release's date is the date of the api-reference commit its tag points to. Otherwise a new release every few days would restart it and an SDK could stay behind for ever. The grace period is 7 days because spec sync opens its PRs the morning after a release and the SDKs merge them as one batch once all seven are approved. `v3.1242.0` took 4 days 16 hours to reach every SDK, over a weekend. While an SDK is within the grace period, the run summary says how long it has left, and the run passes.
+
+Operations and headers are compared only between SDKs whose spec, at their own `spec_tag`, has them. So an SDK that hasn't synced a new release yet is left to the first check, and isn't reported for every operation the release added. A header is compared only between SDKs that support its operation. An operation or header that no SDK supports isn't drift. One that some SDKs support and others mark `"backfill": false` is: the check fails until the SDKs agree.
+
+The run summary has each SDK's `spec_tag`, what is behind, and a table of each operation or header that differs, with yes, no, never or missing for each SDK. Some SDK repositories are private and this repository's run summaries are public. The summary shows each SDK's `spec_tag` and whether it supports each operation and header, which the published packages show anyway. It never quotes method names or reasons from the files.
+
+Each network read is tried 3 times, a few seconds apart. If a file, spec or release date still can't be read, the run fails rather than passing without checking. The summary says what couldn't be checked: make sure the `SPEC_SYNC_READER` app can read the SDK and that its `spec-coverage.json` is valid, then run the workflow again.
+
+To fix drift, merge the SDK's open spec-sync PR, or run `SDK spec sync` by hand with `backfill` ticked to add what an SDK is missing. See [Backfill what an SDK is missing](#backfill-what-an-sdk-is-missing).
+
+A failed run opens an issue labelled `red-lane:sdk-drift` and `team:sdk` through the scheduled run status workflow, and posts to Slack through `SDK_ALERTS_SLACK_WEBHOOK_URL`. Each further failed run comments on the issue, and the next passing run closes it. If the `SPEC_SYNC_READER` secrets aren't set, the run fails rather than passing without checking.
+
+To try a change locally, run `READ_TOKEN=$(gh auth token) API_TOKEN=$(gh auth token) python3 scripts/spec_sync/sdk_drift.py`. It needs `yq` to read the spec.
 
 ## Keep the SDK fixtures in step with sandbox
 
@@ -299,4 +324,4 @@ Third-party actions inside these workflows are pinned to commit SHAs too. Keep t
 
 ## Check changes
 
-Run `actionlint .github/workflows/*.yml`, `tests/deploy-status.sh` (needs `yq` and `xmllint`), `tests/merge-safety.sh` (needs `yq` and `jq`), `tests/scheduled-run-status.sh` (needs `yq` and `jq`), `python3 -m unittest discover -s tests` (the spec sync and release train tests) and `tests/spec-sync-state.sh`. The `Check workflows` workflow runs them on every PR. Before updating callers to a new commit, test it here. On a branch, change the pins in `pr-hygiene.yml` to that commit and run `Check shared PR workflows` manually from that branch with `dry-run` enabled. Author assignment uses `pull_request_target`, so it runs from `main`: merge the pin change, then open a PR to check it.
+Run `actionlint .github/workflows/*.yml`, `tests/deploy-status.sh` (needs `yq` and `xmllint`), `tests/merge-safety.sh` (needs `yq` and `jq`), `tests/scheduled-run-status.sh` (needs `yq` and `jq`), `python3 -m unittest discover -s tests` (the spec sync, drift check and release train tests) and `tests/spec-sync-state.sh`. The `Check workflows` workflow runs them on every PR. Before updating callers to a new commit, test it here. On a branch, change the pins in `pr-hygiene.yml` to that commit and run `Check shared PR workflows` manually from that branch with `dry-run` enabled. Author assignment uses `pull_request_target`, so it runs from `main`: merge the pin change, then open a PR to check it.
