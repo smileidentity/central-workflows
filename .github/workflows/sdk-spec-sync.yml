@@ -353,7 +353,7 @@ jobs:
           distribution: temurin
           java-version: '21'
       - if: matrix.repo == 'smileid-sdk-js'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
       - if: matrix.repo == 'smileid-sdk-php'
@@ -364,7 +364,7 @@ jobs:
           coverage: pcov
           tools: composer
       - if: matrix.repo == 'smileid-sdk-ruby'
-        uses: ruby/setup-ruby@145243922b4465b78e04dd66294782c7de45901f # v1.345.0
+        uses: ruby/setup-ruby@7eaac3fe3108dfb746bef3a3c1a21344d57923c7 # v1.348.0
         with:
           ruby-version: .ruby-version
       # The same tools as smileid-sdk-rust's CI: the toolchain its rust-toolchain.toml names, the
@@ -433,7 +433,7 @@ jobs:
       # Claude runs on Smile ID's Bedrock account. The role trusts only this
       # repository's main branch and can only invoke the Claude models.
       - name: Get Bedrock credentials
-        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ vars.SPEC_SYNC_BEDROCK_ROLE_ARN }}
           aws-region: ${{ vars.SPEC_SYNC_BEDROCK_REGION }}
@@ -443,7 +443,7 @@ jobs:
       # This job has no write token. Claude edits the working tree; the publish job pushes.
       # Its output stays out of the logs, which are public in this repository.
       - id: claude
-        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
+        uses: anthropics/claude-code-action@55f40d5a5f8e26ab89392273c9ba4aa91db07a19 # v1.0.295
         env:
           # The Bedrock role allows one model, so Claude Code's background
           # requests to its smaller model use the same one.
