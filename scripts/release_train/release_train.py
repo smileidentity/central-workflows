@@ -812,9 +812,28 @@ def pr_version(pr):
 
 # Blockers that attention_items() looks for.
 CHECKS_FAILING = "its checks are failure"
+CHECKS_STUCK = "a check has been running for over"
+# No SDK check takes this long. A check still running after it is stuck, and only a
+# person can re-run or cancel it, so the train says so instead of waiting quietly.
+STUCK_AFTER = dt.timedelta(hours=2)
 
 
-def blockers(pr, version, bot):
+def stuck_checks(rollup, now):
+    """The names of check runs that started more than STUCK_AFTER before now and haven't finished."""
+    stuck = []
+    for item in rollup or []:
+        if (item.get("status") or "COMPLETED").upper() == "COMPLETED" or not item.get("startedAt"):
+            continue
+        try:
+            started = dt.datetime.fromisoformat(item["startedAt"].replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if now - started > STUCK_AFTER:
+            stuck.append(item.get("name") or "unnamed")
+    return sorted(set(stuck))
+
+
+def blockers(pr, version, bot, now=None):
     """Why a release PR can't merge yet; empty when it can."""
     problems = []
     # The marker alone proves nothing: anyone who can edit the PR can write it.
@@ -829,7 +848,12 @@ def blockers(pr, version, bot):
     if checks == "failure":
         problems.append(CHECKS_FAILING)
     elif checks != "success":
-        problems.append(f"its checks are {checks}")
+        stuck = stuck_checks(pr.get("statusCheckRollup"), now) if now else []
+        if stuck:
+            hours = int(STUCK_AFTER.total_seconds() // 3600)
+            problems.append(f"{CHECKS_STUCK} {hours} hours: {', '.join(stuck)}")
+        else:
+            problems.append(f"its checks are {checks}")
     # BEHIND means main moved on. Each hourly run rebuilds the PR at the batch's
     # version, or the plan job reports it as left behind (see attention_items).
     merge_state = (pr.get("mergeStateStatus") or "").upper()
@@ -856,7 +880,7 @@ def find_batch(prs_by_repo):
     return newest, batch, stale
 
 
-def land_batch(prs_by_repo, token, latest_versions, bot):
+def land_batch(prs_by_repo, token, latest_versions, bot, now=None):
     """Merge the batch when every PR in it is approved and green. Returns a report."""
     version, batch, stale = find_batch(prs_by_repo)
     for pr in stale:
@@ -864,7 +888,7 @@ def land_batch(prs_by_repo, token, latest_versions, bot):
     if not batch:
         return {"version": None, "merged": [], "waiting": {}}
     urls = {repo: pr["url"] for repo, pr in batch.items()}
-    waiting = {repo: blockers(pr, version, bot) for repo, pr in batch.items()}
+    waiting = {repo: blockers(pr, version, bot, now) for repo, pr in batch.items()}
     waiting = {repo: why for repo, why in waiting.items() if why}
     # Judge each SDK against its own last release: once a person merges one PR of a
     # major batch and the train tags it, the others are still major for their SDKs.
@@ -948,6 +972,10 @@ def attention_items(report):
         for repo, why in report.get("waiting", {}).items():
             if CHECKS_FAILING in why:
                 items.append(f"{urls[repo]}: its checks are failing, so the v{version} batch can't merge.")
+            for problem in why:
+                if problem.startswith(CHECKS_STUCK):
+                    items.append(f"{urls[repo]}: {problem}, so the v{version} batch can't merge. "
+                                 "Re-run or cancel it.")
     # Only a PR still in the newest batch: one this run's publish replaced is no longer in the way.
     for repo, why in report.get("left_behind", {}).items():
         if repo in urls:
@@ -1053,7 +1081,7 @@ def land(token, now, bot, repos=None):
         except TrainError as e:
             print(f"::warning::Could not read {repo}, so its release PRs were left alone: {e}")
     latest_versions = {r: v for r, v in latest_versions.items() if v}
-    report = land_batch(prs_by_repo, token, latest_versions, bot)
+    report = land_batch(prs_by_repo, token, latest_versions, bot, now)
     tags, tag_failed = {}, {}
     for repo in repos:
         if repo not in latest_versions and repo not in prs_by_repo:
