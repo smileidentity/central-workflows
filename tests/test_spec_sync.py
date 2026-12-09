@@ -889,6 +889,40 @@ class StatusTest(unittest.TestCase):
             s.promote_prs(["smileid-sdk-go"], "t", bot=BOT)
         self.assertFalse(any("--undo" in c for c in calls))
 
+    def test_promote_asks_reviewers_to_review_ready_prs(self):
+        green = [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+
+        def pr(number, draft, ready_ok=True, requests=(), reviews=()):
+            return {"number": number, "url": f"u{number}", "isDraft": draft, "headRefName": f"spec-sync/p{number}",
+                    "statusCheckRollup": green, "isCrossRepository": False, "author": BOT_AUTHOR, "changedFiles": 1,
+                    "body": s.write_marker(s.PR_MARKER, {"ready_ok": ready_ok}),
+                    "reviewRequests": [{"__typename": "User", "login": r} for r in requests],
+                    "latestReviews": [{"author": {"login": a}, "state": st} for a, st in reviews]}
+
+        # #2 is marked ready this run. #3 is already ready: Ann is asked, Bob commented and Cy's
+        # approval was dismissed by a refresh. #4 has gaps, so it stays a draft and nobody is asked.
+        listed = [pr(2, draft=True), pr(3, draft=False, requests=["Ann"], reviews=[("bob", "COMMENTED"), ("cy", "DISMISSED")]),
+                  pr(4, draft=True, ready_ok=False)]
+        calls = []
+
+        def fake_gh(args, token, **kwargs):
+            calls.append(args)
+            if args[-1] == "reviewers[]=bad":
+                raise s.SpecSyncError("refused")
+            return json.dumps(listed) if args[:2] == ["pr", "list"] else ""
+
+        with mock.patch.object(s, "gh", fake_gh), mock.patch("builtins.print"):
+            s.promote_prs(["smileid-sdk-go"], "t", bot=BOT, reviewers=["bad", "ann", "Bob", "cy"])
+        asked = [(c[3].rsplit("/", 2)[-2], c[-1].split("=", 1)[1]) for c in calls if c[:3] == ["api", "-X", "POST"]]
+        # A refused request doesn't stop the others.
+        self.assertEqual(asked, [("2", "bad"), ("2", "ann"), ("2", "Bob"), ("2", "cy"), ("3", "bad"), ("3", "cy")])
+        self.assertTrue(all("pr list" not in " ".join(c) or "reviewRequests,latestReviews" in " ".join(c) for c in calls))
+        # Without reviewers nothing is asked.
+        calls.clear()
+        with mock.patch.object(s, "gh", fake_gh), mock.patch("builtins.print"):
+            s.promote_prs(["smileid-sdk-go"], "t", bot=BOT)
+        self.assertFalse(any(c[:2] == ["api", "-X"] for c in calls))
+
     def test_promote_carries_on_when_closing_or_undoing_fails(self):
         green = [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}]
         listed = [{"number": 6, "url": "u6", "isDraft": False, "headRefName": "spec-sync/a", "statusCheckRollup": green,
@@ -1061,6 +1095,31 @@ class StatusTest(unittest.TestCase):
         self.assertIn("Pending lambda releases: `v3.13.0`. Last processed: `v3.12.0`.", body)
         self.assertIn((["issue", "edit", "8", "--repo", "o/r", "--body-file", str(Path(state) / "b.md")], "issue"), calls)
 
+    def test_status_command_starts_the_release_train_only_after_a_merge(self):
+        state = tempfile.mkdtemp()
+        results = Path(state) / "results"
+        results.mkdir()
+        env = {"APP_TOKEN": "app", "BOT": BOT, "ISSUE_TOKEN": "issue", "GITHUB_REPOSITORY": "o/r"}
+        for merged in ([], ["u1"]):
+            calls = []
+
+            def fake_gh(args, token, check=True, **kwargs):
+                calls.append((args, token))
+                if args[:2] == ["issue", "create"]:
+                    return "https://github.com/o/r/issues/9\n"
+                if not check:
+                    return (0, "", "")
+                return "[]" if args[1] == "list" else ""
+
+            with mock.patch.object(s, "gh", fake_gh), mock.patch.object(s, "merge_approved_sets", return_value=merged), \
+                    mock.patch.dict(os.environ, env), mock.patch("builtins.print"):
+                self.assertEqual(s.main(["status", "--state-dir", state, "--results-dir", str(results),
+                                         "--planned-repos", "[]", "--sync-result", "skipped", "--run-url", RUN,
+                                         "--body-file", str(Path(state) / "b.md")]), 0)
+            dispatched = [c for c in calls if c[0][:2] == ["workflow", "run"]]
+            self.assertEqual(dispatched, [(["workflow", "run", s.RELEASE_WORKFLOW, "--repo", "o/r"], "issue")] if merged
+                             else [])
+
     def test_status_issue_create_and_edit(self):
         calls = []
 
@@ -1189,6 +1248,135 @@ class RepoHarness:
 
     def remote_files(self, branch):
         return sh(["git", "--git-dir", str(self.remote), "ls-tree", "--name-only", branch]).split()
+
+
+SHA = "a" * 40
+OTHER_SHA = "b" * 40
+
+
+def ready_pr(number, branch="spec-sync/rolling", **overrides):
+    """A PR entry as promote_prs returns it, ready to merge unless overridden."""
+    return {"number": number, "url": f"u{number}", "draft": False, "checks": "success", "branch": branch,
+            "spec_tag": "", "behind": False, "refresh_problem": None, "gaps": False, "head_sha": SHA,
+            "approved": True, "merge_state": "CLEAN", **overrides}
+
+
+def every_sdk(make):
+    prs = {repo: [] for repo in s.ALL_REPOS}
+    for i, repo in enumerate(s.SDK_REPOS):
+        prs[repo] = [make(i + 1)]
+    return prs
+
+
+class MergeApprovedSetsTest(unittest.TestCase):
+    def setUp(self):
+        self.state = Path(tempfile.mkdtemp())
+        # Every SDK has synced the only pending release.
+        write_state(self.state, "pending", {**record("v3.12.0", "v3.11.0"),
+                                            "processed_repos": {repo: {} for repo in s.SDK_REPOS}})
+
+    def write_port(self, key, **fields):
+        folder = self.state / "state" / s.PORT_STATE
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{key}.json").write_text(json.dumps({"source": {"repo": "smileid-sdk-ruby", "number": 64},
+                                                        **fields}))
+
+    def test_human_approved(self):
+        person = {"state": "APPROVED", "author": {"login": "beaglebets"}}
+        self.assertTrue(s.human_approved({"reviewDecision": "APPROVED", "latestReviews": [person]}))
+        # GitHub must count it approved, a bot's approval doesn't count, and a request for changes blocks it.
+        self.assertFalse(s.human_approved({"reviewDecision": "REVIEW_REQUIRED", "latestReviews": [person]}))
+        self.assertFalse(s.human_approved({"reviewDecision": "APPROVED", "latestReviews": [
+            {"state": "APPROVED", "author": {"login": "app/smile-bot"}}]}))
+        self.assertFalse(s.human_approved({"reviewDecision": "APPROVED", "latestReviews": [
+            person, {"state": "CHANGES_REQUESTED", "author": {"login": "ayinloya"}}]}))
+
+    def test_a_complete_approved_spec_sync_set_is_ready(self):
+        prs = every_sdk(ready_pr)
+        prs["smileid-sdk-fixtures"] = [ready_pr(99, approved=False)]
+        sets = s.approved_sets(prs, self.state)
+        # The fixtures PR isn't part of the set: it stays manual.
+        self.assertEqual([(name, len(members)) for name, members in sets], [("spec sync", 7)])
+
+    def test_one_pr_that_is_not_ready_holds_back_the_whole_set(self):
+        for override in ({"approved": False}, {"draft": True}, {"gaps": True}, {"behind": True},
+                         {"checks": "pending"}, {"merge_state": "BEHIND"}, {"head_sha": ""}):
+            prs = every_sdk(ready_pr)
+            prs["smileid-sdk-go"] = [ready_pr(1, **override)]
+            self.assertEqual(s.approved_sets(prs, self.state), [], override)
+
+    def test_spec_sync_waits_until_every_sdk_has_synced(self):
+        write_state(self.state, "pending", {**record("v3.13.0", "v3.12.0"),
+                                            "processed_repos": {"smileid-sdk-go": {}}})
+        self.assertEqual(s.approved_sets(every_sdk(ready_pr), self.state), [])
+
+    def test_an_unreadable_repository_holds_back_every_set(self):
+        prs = every_sdk(ready_pr)
+        prs["smileid-sdk-go"] = None
+        self.assertEqual(s.approved_sets(prs, self.state), [])
+
+    def test_a_port_set_merges_once_every_other_sdk_has_taken_it(self):
+        branch = "parity-port/ruby-64"
+        # Ruby is the source, and Go needed no change, so five SDKs have a PR.
+        prs = {repo: [] for repo in s.ALL_REPOS}
+        for i, repo in enumerate(r for r in s.SDK_REPOS if r not in ("smileid-sdk-ruby", "smileid-sdk-go")):
+            prs[repo] = [ready_pr(i + 1, branch)]
+        self.write_port("ruby-64", complete=False)
+        self.assertEqual(s.approved_sets(prs, self.state), [])
+        self.write_port("ruby-64", complete=True, gave_up={"smileid-sdk-rust": {}})
+        self.assertEqual(s.approved_sets(prs, self.state), [])
+        self.write_port("ruby-64", complete=True)
+        self.assertEqual([(name, len(members)) for name, members in s.approved_sets(prs, self.state)],
+                         [(branch, 5)])
+
+    def fake_gh(self, reviews_for, fail_merge=()):
+        calls = []
+
+        def fake(args, token, **kwargs):
+            calls.append(args)
+            if args[0] == "api":
+                number = int(args[-1].split("/")[-2])
+                return json.dumps([reviews_for(number)])
+            if args[:2] == ["pr", "merge"] and args[2] in fail_merge:
+                raise s.SpecSyncError("merge refused")
+            return ""
+        return fake, calls
+
+    def test_merge_approved_sets_merges_every_pr_at_its_approved_commit(self):
+        prs = every_sdk(ready_pr)
+        approval = [{"user": {"login": "beaglebets", "type": "User"}, "state": "APPROVED", "commit_id": SHA}]
+        fake, calls = self.fake_gh(lambda n: approval, fail_merge={"3"})
+        with mock.patch.object(s, "gh", fake), mock.patch("builtins.print"):
+            merged = s.merge_approved_sets(prs, self.state, "t")
+        merges = [c for c in calls if c[:2] == ["pr", "merge"]]
+        self.assertEqual(len(merges), 7)
+        self.assertIn(["pr", "merge", "1", "--repo", f"smileidentity/{s.SDK_REPOS[0]}", "--squash", "--delete-branch",
+                       "--match-head-commit", SHA], merges)
+        # A merge that fails is left open for a person; the others still merge.
+        self.assertEqual(len(merged), 6)
+        self.assertEqual([p["number"] for p in prs[s.SDK_REPOS[2]]], [3])
+        self.assertEqual(prs[s.SDK_REPOS[0]], [])
+
+    def test_an_approval_of_an_older_commit_stops_the_whole_set(self):
+        prs = every_sdk(ready_pr)
+
+        def reviews(number):
+            # A refresh pushed to #4 after the approval; a bot's approval of the new commit doesn't count.
+            return [{"user": {"login": "beaglebets", "type": "User"}, "state": "APPROVED",
+                     "commit_id": OTHER_SHA if number == 4 else SHA},
+                    {"user": {"login": "smile-bot[bot]", "type": "Bot"}, "state": "APPROVED", "commit_id": SHA}]
+        fake, calls = self.fake_gh(reviews)
+        with mock.patch.object(s, "gh", fake), mock.patch("builtins.print"):
+            self.assertEqual(s.merge_approved_sets(prs, self.state, "t"), [])
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls))
+
+    def test_a_later_request_for_changes_replaces_an_approval(self):
+        prs = every_sdk(ready_pr)
+        reviews = [{"user": {"login": "beaglebets", "type": "User"}, "state": "APPROVED", "commit_id": SHA},
+                   {"user": {"login": "beaglebets", "type": "User"}, "state": "CHANGES_REQUESTED", "commit_id": SHA}]
+        fake, calls = self.fake_gh(lambda n: reviews)
+        with mock.patch.object(s, "gh", fake), mock.patch("builtins.print"):
+            self.assertEqual(s.merge_approved_sets(prs, self.state, "t"), [])
 
 
 class PrepareAndPublishTest(RepoHarness, unittest.TestCase):

@@ -552,6 +552,31 @@ class LandTest(unittest.TestCase):
         self.assertIn("the release train did not make it", report["waiting"]["smileid-sdk-ruby"])
         self.assertEqual(fake.calls, [])
 
+    def test_says_when_a_check_has_been_running_for_hours(self):
+        now = dt.datetime(2026, 12, 8, 17, 0, tzinfo=dt.timezone.utc)
+
+        def running(started):
+            return {"__typename": "CheckRun", "workflowName": "test", "name": "spec-coverage", "status": "IN_PROGRESS",
+                    "conclusion": "", "startedAt": started}
+
+        stuck, fresh = release_pr(1, "13.3.0"), release_pr(2, "13.3.0")
+        stuck["statusCheckRollup"] += [running("2026-12-08T07:08:13Z")]
+        fresh["statusCheckRollup"] += [running("2026-12-08T16:30:00Z")]
+        prs = {"smileid-sdk-ruby": [stuck], "smileid-sdk-go": [fresh]}
+        with mock.patch.object(t, "gh", FakeGh()):
+            report = t.land_batch(prs, "tok", self.LATEST, BOT, now)
+        self.assertEqual(report["waiting"]["smileid-sdk-ruby"],
+                         ["a check has been running for over 2 hours: spec-coverage"])
+        self.assertEqual(report["waiting"]["smileid-sdk-go"], ["its checks are pending"])
+        (item,) = t.attention_items(report)
+        self.assertIn("pull/1: a check has been running for over 2 hours: spec-coverage, so the v13.3.0 batch can't "
+                      "merge. Re-run or cancel it.", item)
+        # Without the time, a running check is only pending, as before.
+        with mock.patch.object(t, "gh", FakeGh()):
+            report = t.land_batch(prs, "tok", self.LATEST, BOT)
+        self.assertEqual(report["waiting"]["smileid-sdk-ruby"], ["its checks are pending"])
+        self.assertEqual(t.attention_items(report), [])
+
     def test_merges_the_whole_batch(self):
         prs = {"smileid-sdk-go": [release_pr(1, "13.3.0")], "smileid-sdk-rust": [release_pr(2, "13.3.0")]}
         fake = FakeGh()

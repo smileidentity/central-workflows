@@ -1653,8 +1653,35 @@ def author_login(pr):
     return (pr.get("author") or {}).get("login") or "unknown"
 
 
-def promote_prs(repos, token, latest_api_tag=None, *, bot):
-    """Mark green draft spec-sync PRs ready. Returns the open PRs per repo.
+def missing_reviewers(pr, reviewers):
+    """The reviewers to ask for a ready PR: not yet asked, and no review that still stands.
+
+    A refresh dismisses approvals, so someone whose latest review was dismissed is asked
+    again. Someone who approved, commented or asked for changes is left alone, so the
+    request doesn't come back every hour.
+    """
+    asked = {(r.get("login") or r.get("slug") or r.get("name") or "").lower() for r in pr.get("reviewRequests") or []}
+    reviewed = {((r.get("author") or {}).get("login") or "").lower() for r in pr.get("latestReviews") or []
+                if r.get("state") != "DISMISSED"}
+    skip = asked | reviewed | {author_login(pr).lower()}
+    return [r for r in reviewers if r.lower() not in skip]
+
+
+def request_reviews(repo, pr, reviewers, token):
+    """Ask each missing reviewer to review a ready PR. A refused request warns and doesn't stop the others."""
+    for reviewer in missing_reviewers(pr, reviewers):
+        try:
+            gh(["api", "-X", "POST", f"repos/{ORG}/{repo}/pulls/{pr['number']}/requested_reviewers",
+                "-f", f"reviewers[]={reviewer}"], token)
+        except SpecSyncError as e:
+            print(f"::warning::Could not ask {reviewer} to review {pr['url']}: {e}")
+        else:
+            print(f"Asked {reviewer} to review {pr['url']}")
+
+
+def promote_prs(repos, token, latest_api_tag=None, *, bot, reviewers=()):
+    """Mark green draft spec-sync PRs ready, and ask reviewers to review ready ones.
+    Returns the open PRs per repo.
 
     Only PRs the bot opened count. The state marker in a description isn't
     enough, because anyone who can edit a PR can write it, so a person's PR
@@ -1663,6 +1690,10 @@ def promote_prs(repos, token, latest_api_tag=None, *, bot):
     A PR written against an older spec than latest_api_tag goes back to draft,
     so it can't be merged with code the newer spec changed, until the next sync
     refreshes it. A PR that no longer changes anything is closed.
+
+    Each ready PR's reviewers are asked to review it, as the release train asks for
+    release PRs, because the workflow's PRs get no reviewers otherwise. Drafts aren't:
+    they wait for a person to close their gaps first.
     """
     found = {}
     for repo in repos:
@@ -1674,7 +1705,8 @@ def promote_prs(repos, token, latest_api_tag=None, *, bot):
                     continue
                 out = gh(
                     ["pr", "list", "--repo", f"{ORG}/{repo}", "--label", label, "--state", "open",
-                     "--json", "number,url,title,isDraft,body,headRefName,statusCheckRollup,isCrossRepository,changedFiles,author",
+                     "--json", "number,url,title,isDraft,body,headRefName,statusCheckRollup,isCrossRepository,"
+                     "changedFiles,author,reviewRequests,latestReviews,headRefOid,reviewDecision,mergeStateStatus",
                      "--limit", "50"],
                     token,
                 )
@@ -1735,11 +1767,131 @@ def promote_prs(repos, token, latest_api_tag=None, *, bot):
                 else:
                     print(f"Marked {pr['url']} ready for review")
                     draft = False
+            if not draft and reviewers:
+                request_reviews(repo, pr, reviewers, token)
             prs.append({"number": pr["number"], "url": pr["url"], "draft": draft, "checks": checks,
                         "branch": pr.get("headRefName", ""), "spec_tag": marker.get("spec_tag", ""),
-                        "behind": behind, "refresh_problem": problem, "gaps": not marker.get("ready_ok")})
+                        "behind": behind, "refresh_problem": problem, "gaps": not marker.get("ready_ok"),
+                        "head_sha": pr.get("headRefOid", ""), "approved": human_approved(pr),
+                        "merge_state": pr.get("mergeStateStatus", "")})
         found[repo] = sorted(prs, key=lambda p: p["number"])
     return found
+
+
+def is_bot_login(login):
+    login = login or ""
+    return login.endswith("[bot]") or login.startswith("app/")
+
+
+def human_approved(pr):
+    """Whether GitHub counts the PR approved, a person approved it, and nobody's review asks for changes.
+
+    gh's latestReviews has no commit, so approved_head checks the approval is of the current
+    commit just before a merge.
+    """
+    if pr.get("reviewDecision") != "APPROVED":
+        return False
+    reviews = pr.get("latestReviews") or []
+    if any(review.get("state") == "CHANGES_REQUESTED" for review in reviews):
+        return False
+    return any(review.get("state") == "APPROVED" and not is_bot_login((review.get("author") or {}).get("login"))
+               for review in reviews)
+
+
+def approved_head(repo, pr, token):
+    """Whether a person's latest review of the PR approves its current commit.
+
+    An approval of an older commit doesn't count: a refresh pushes code nobody has read.
+    """
+    out = gh(["api", "--paginate", "--slurp", f"repos/{ORG}/{repo}/pulls/{int(pr['number'])}/reviews"], token)
+    latest = {}
+    for page in json.loads(out or "[]"):
+        for review in page:
+            user = review.get("user") or {}
+            if user.get("type") == "Bot" or is_bot_login(user.get("login")):
+                continue
+            if review.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                latest[user.get("login")] = review
+    return any(r.get("state") == "APPROVED" and r.get("commit_id") == pr["head_sha"] for r in latest.values())
+
+
+def ready_to_merge(pr):
+    """Whether one PR of a set could merge now: approved by a person, green, current and clean."""
+    return (not pr["draft"] and not pr["behind"] and not pr["gaps"] and pr["checks"] == "success"
+            and pr.get("approved") and pr.get("merge_state") == "CLEAN" and SHA_RE.match(pr.get("head_sha") or ""))
+
+
+def approved_sets(prs, state_dir):
+    """The sets of spec-sync and port PRs that are complete and approved, so may merge together.
+
+    A set is every SDK's PR for one change. Spec sync is one set: the open spec-sync PRs in
+    every SDK, complete once every SDK has synced every pending release, so no SDK still has
+    a PR to come. A port is a set per source PR, complete once every other SDK has taken it
+    and none was given up on. An SDK that needed no change has no PR in its set. The fixtures
+    repository isn't an SDK and its PRs stay manual.
+
+    Returns (name, [(repo, pr), ...]) for each set whose every PR is ready to merge.
+    """
+    sets = {}
+    for repo in SDK_REPOS:
+        for pr in prs.get(repo) or []:
+            branch = pr.get("branch", "")
+            if branch.startswith("spec-sync/"):
+                sets.setdefault("spec sync", []).append((repo, pr))
+            elif branch.startswith(PORT_BRANCH_PREFIX):
+                sets.setdefault(branch, []).append((repo, pr))
+    if any(prs.get(repo) is None for repo in SDK_REPOS):
+        # A repository that couldn't be read might hold an unapproved PR of any set.
+        return []
+    pending = load_records(state_dir, "pending")
+    synced = all(processed_repos(r) >= set(SDK_REPOS) for r in pending)
+    ports, _ = load_ports(state_dir)
+    ready = []
+    for name, members in sorted(sets.items()):
+        if name == "spec sync":
+            complete = synced
+        else:
+            record = ports.get(name[len(PORT_BRANCH_PREFIX):]) or {}
+            complete = bool(record.get("complete")) and not record.get("gave_up")
+        if complete and all(ready_to_merge(pr) for _, pr in members):
+            ready.append((name, members))
+    return ready
+
+
+def merge_approved_sets(prs, state_dir, token):
+    """Merge each complete set whose every PR a person approved. Returns the merged PR URLs.
+
+    Approving every SDK's PR for a change is the permission to merge it, so a set merges
+    all together or waits. Each PR's current commit must be the one a person approved, and
+    each merge names that commit, so a push after the approval stops it. A merge that fails is left for a person and warned about; the
+    PRs already merged stay merged, as with the release train.
+    """
+    merged = []
+    for name, members in approved_sets(prs, state_dir):
+        try:
+            unread = [pr["url"] for repo, pr in members if not approved_head(repo, pr, token)]
+        except (SpecSyncError, json.JSONDecodeError) as e:
+            print(f"::warning::Could not read the reviews of {name}, so it isn't merged this run: {e}")
+            continue
+        if unread:
+            print(f"Not merging {name}: nobody approved the current commit of " + ", ".join(unread))
+            continue
+        print(f"Every PR in {name} is approved by a person and green, so merging "
+              + ", ".join(pr["url"] for _, pr in members))
+        for repo, pr in members:
+            try:
+                gh(["pr", "merge", str(pr["number"]), "--repo", f"{ORG}/{repo}", "--squash", "--delete-branch",
+                    "--match-head-commit", pr["head_sha"]], token)
+            except SpecSyncError as e:
+                print(f"::warning::Could not merge {pr['url']}, so it needs a person: {e}")
+            else:
+                print(f"Merged {pr['url']}")
+                merged.append(pr["url"])
+                prs[repo] = [p for p in prs[repo] if p["number"] != pr["number"]]
+    return merged
+
+
+RELEASE_WORKFLOW = "sdk-release-train.yml"
 
 
 def update_last_runs(previous, job_results, planned_repos, run_url, now, sync_result):
@@ -2529,7 +2681,18 @@ def main(argv=None):
             if not bot_slug(bot):
                 raise SpecSyncError("BOT has no app slug, so no spec-sync PR would count as the workflow's own. "
                                     "Check the app-token step's app-slug output.")
-            prs = promote_prs(ALL_REPOS, token, latest_tag(api_tags), bot=bot)
+            reviewers = [r.strip() for r in os.environ.get("REVIEWERS", "").split(",") if r.strip()]
+            prs = promote_prs(ALL_REPOS, token, latest_tag(api_tags), bot=bot, reviewers=reviewers)
+            merged = merge_approved_sets(prs, args.state_dir, token)
+            if merged:
+                # A manual run releases every SDK with unreleased changes, whatever its cadence.
+                try:
+                    gh(["workflow", "run", RELEASE_WORKFLOW, "--repo", repo_full], issue_token)
+                except SpecSyncError as e:
+                    print(f"::warning::Merged {len(merged)} PRs but could not start the release train: {e}. "
+                          "Start it by hand.")
+                else:
+                    print("Started the release train for the merged changes")
             results = [read_json(p, {}) for p in sorted(Path(args.results_dir).glob("**/job-result.json"))]
             issue = find_status_issue(repo_full, issue_token)
             previous = read_marker(issue["body"], ISSUE_MARKER).get("runs", {}) if issue else {}

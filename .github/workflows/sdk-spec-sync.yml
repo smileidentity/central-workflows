@@ -704,6 +704,8 @@ jobs:
     permissions:
       contents: read
       issues: write
+      # Starts the release train after it merges a set of approved PRs.
+      actions: write
     steps:
       - id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -728,11 +730,13 @@ jobs:
         with:
           pattern: spec-sync-result-*
           path: ${{ runner.temp }}/results
-      - name: Mark green PRs ready and update the status issue
+      - name: Mark green PRs ready, merge approved sets and update the status issue
         env:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
           # Only PRs this bot opened are marked ready, moved to draft or closed.
           BOT: ${{ steps.app-token.outputs.app-slug }}[bot]
+          # Asked to review every ready PR, like the release train's PRs. Comma-separated logins.
+          REVIEWERS: ${{ vars.SDK_RELEASE_REVIEWERS }}
           ISSUE_TOKEN: ${{ github.token }}
           REPOS: ${{ needs.publish.result != 'skipped' && needs.plan.outputs.repos || '[]' }}
           SYNC_RESULT: ${{ needs.sync.result == 'success' && needs.publish.result || needs.sync.result }}
