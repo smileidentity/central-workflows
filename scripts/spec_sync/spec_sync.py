@@ -420,7 +420,7 @@ def refresh_problem(pr):
 
 
 def refresh_units(open_prs, latest_api_tag, planned_branches):
-    """Jobs that bring open spec-sync PRs up to the newest api-reference tag.
+    """Jobs that bring open spec-sync PRs up to the newest api-reference tag and the default branch.
 
     A spec change that lands while a PR is open must reach that PR, or the PR
     merges code written against the old spec. The pending records can't show
@@ -428,20 +428,30 @@ def refresh_units(open_prs, latest_api_tag, planned_branches):
     finds nothing to change. Any open PR whose recorded spec tag is older than
     the newest one gets a refresh job, unless this run already has a job for its
     branch.
+
+    A PR that conflicts with its default branch gets one too, though it matches
+    the spec: a refresh merges the default branch in and resolves the conflicts.
+    Without one it can't merge, so its whole set waits, and nothing else would
+    refresh it before the spec next changes.
     """
     units = []
     if not latest_api_tag:
         return units
     for pr in open_prs or []:
         branch, spec_tag, kind = pr.get("branch", ""), pr.get("spec_tag", ""), pr.get("kind", "")
-        if branch in planned_branches or not is_behind(spec_tag, latest_api_tag):
+        behind = is_behind(spec_tag, latest_api_tag)
+        if branch in planned_branches or not (behind or pr.get("conflicts")):
             continue
         problem = refresh_problem(pr)
         if problem:
-            print(f"::warning::{pr.get('url') or branch} is behind the spec but was not refreshed: {problem}. "
+            why = "is behind the spec" if behind else "conflicts with the default branch"
+            print(f"::warning::{pr.get('url') or branch} {why} but was not refreshed: {problem}. "
                   "Refresh it by hand.")
             continue
-        u = unit(kind, branch, spec_tag, latest_api_tag, [], pr.get("scope", "") if kind == "scoped" else "")
+        # A PR whose description records no spec tag is compared from the newest one: its
+        # refresh only resolves the conflicts.
+        base_tag = spec_tag if TAG_RE.match(spec_tag or "") else latest_api_tag
+        u = unit(kind, branch, base_tag, latest_api_tag, [], pr.get("scope", "") if kind == "scoped" else "")
         u["refresh"] = True
         units.append(u)
     return units
@@ -1031,7 +1041,8 @@ def open_pr_info(pr):
         match = SCOPED_TITLE.match(pr.get("title", ""))
         scope = match.group(1) if match else ""
     return {"number": pr.get("number"), "url": pr.get("url", ""), "branch": branch, "kind": kind,
-            "spec_tag": marker.get("spec_tag", ""), "scope": scope}
+            "spec_tag": marker.get("spec_tag", ""), "scope": scope,
+            "conflicts": pr.get("mergeable") == "CONFLICTING"}
 
 
 def list_open_prs(repos, token, bot):
@@ -1045,7 +1056,8 @@ def list_open_prs(repos, token, bot):
     for repo in repos:
         try:
             out = gh(["pr", "list", "--repo", f"{ORG}/{repo}", "--label", LABEL, "--state", "open",
-                      "--json", "number,url,title,body,headRefName,isCrossRepository,author", "--limit", "50"], token)
+                      "--json", "number,url,title,body,headRefName,isCrossRepository,author,mergeable", "--limit", "50"],
+                     token)
         except SpecSyncError as e:
             print(f"::warning::Could not list the spec-sync pull requests in {repo}, so none are refreshed: {e}")
             continue
@@ -1180,7 +1192,13 @@ def prepare(*, u, repo, workdir, ctx, state_dir, template, token, read_token, so
     if u["kind"] == "backfill" and u.get("refresh"):
         kind_note = ("This is a backfill pull request: it adds operations and response headers that the spec "
                      "already had but this SDK didn't support. Do not make breaking changes to the public API.")
-    if u.get("refresh"):
+    if u.get("refresh") and u["base_tag"] == u["spec_tag"]:
+        kind_note += (
+            "\n\nThis run brings the open pull request up to date with the default branch, which changed under "
+            f"it. The pull request already matches the spec at `{u['spec_tag']}`, so there is no spec change to "
+            "make: resolve the merge conflicts, keeping the work of both sides, and change nothing else."
+        )
+    elif u.get("refresh"):
         kind_note += (
             f"\n\nThis run brings the open pull request up to date. It was written against the spec at "
             f"`{u['base_tag']}`, and the spec has changed since. "
@@ -1744,9 +1762,12 @@ def promote_prs(repos, token, latest_api_tag=None, *, bot, reviewers=()):
             behind = is_behind(marker.get("spec_tag"), latest_api_tag)
             # A PR the workflow can't refresh is still held back, so it isn't merged with
             # code the newer spec changed, but it needs a person to refresh it.
-            problem = refresh_problem(open_pr_info(pr)) if behind else None
+            conflicts = pr.get("mergeStateStatus") == "DIRTY"
+            refreshable = behind or (conflicts and str(pr.get("headRefName", "")).startswith("spec-sync/"))
+            problem = refresh_problem(open_pr_info(pr)) if refreshable else None
             if problem:
-                print(f"::warning::{pr['url']} is behind the spec and can't be refreshed automatically: {problem}. "
+                why = "is behind the spec" if behind else "conflicts with the default branch"
+                print(f"::warning::{pr['url']} {why} and can't be refreshed automatically: {problem}. "
                       "Refresh it by hand.")
             if behind and not draft:
                 try:
@@ -1773,7 +1794,8 @@ def promote_prs(repos, token, latest_api_tag=None, *, bot, reviewers=()):
                         "branch": pr.get("headRefName", ""), "spec_tag": marker.get("spec_tag", ""),
                         "behind": behind, "refresh_problem": problem, "gaps": not marker.get("ready_ok"),
                         "head_sha": pr.get("headRefOid", ""), "approved": human_approved(pr),
-                        "merge_state": pr.get("mergeStateStatus", "")})
+                        "merge_state": pr.get("mergeStateStatus", ""),
+                        "conflicts": conflicts})
         found[repo] = sorted(prs, key=lambda p: p["number"])
     return found
 
@@ -1815,6 +1837,28 @@ def approved_head(repo, pr, token):
     return any(r.get("state") == "APPROVED" and r.get("commit_id") == pr["head_sha"] for r in latest.values())
 
 
+def merge_blockers(pr):
+    """Why one PR of a set can't merge yet, in words for the run log. Empty when it can."""
+    reasons = []
+    if pr["draft"]:
+        reasons.append("draft")
+    if pr["behind"]:
+        reasons.append("behind the spec")
+    if pr["gaps"]:
+        reasons.append("has gaps")
+    if pr["checks"] != "success":
+        reasons.append(f"checks {pr['checks']}")
+    if not pr.get("approved"):
+        reasons.append("not approved by a person")
+    if pr.get("conflicts"):
+        reasons.append("conflicts with the default branch")
+    elif pr.get("merge_state") != "CLEAN":
+        reasons.append(f"merge state {pr.get('merge_state') or 'unknown'}")
+    if not SHA_RE.match(pr.get("head_sha") or ""):
+        reasons.append("no head commit")
+    return reasons
+
+
 def ready_to_merge(pr):
     """Whether one PR of a set could merge now: approved by a person, green, current and clean."""
     return (not pr["draft"] and not pr["behind"] and not pr["gaps"] and pr["checks"] == "success"
@@ -1853,8 +1897,16 @@ def approved_sets(prs, state_dir):
         else:
             record = ports.get(name[len(PORT_BRANCH_PREFIX):]) or {}
             complete = bool(record.get("complete")) and not record.get("gave_up")
-        if complete and all(ready_to_merge(pr) for _, pr in members):
-            ready.append((name, members))
+        if not complete:
+            gave_up = name != "spec sync" and (ports.get(name[len(PORT_BRANCH_PREFIX):]) or {}).get("gave_up")
+            print(f"Not merging {name}: the workflow gave up porting it to an SDK, so it needs a person."
+                  if gave_up else f"Not merging {name} yet: not every SDK has its PR yet.")
+            continue
+        blocked = [f"{pr['url']} ({', '.join(merge_blockers(pr))})" for _, pr in members if not ready_to_merge(pr)]
+        if blocked:
+            print(f"Not merging {name} yet: " + "; ".join(blocked))
+            continue
+        ready.append((name, members))
     return ready
 
 
@@ -1892,6 +1944,7 @@ def merge_approved_sets(prs, state_dir, token):
 
 
 RELEASE_WORKFLOW = "sdk-release-train.yml"
+SYNC_WORKFLOW = "sdk-spec-sync.yml"
 
 
 def update_last_runs(previous, job_results, planned_repos, run_url, now, sync_result):
@@ -1918,9 +1971,90 @@ def update_last_runs(previous, job_results, planned_repos, run_url, now, sync_re
     return runs
 
 
-def render_status_issue(*, prs, runs, pending, last_processed, run_url, now, synced=None):
-    """synced maps a pending tag to the number of repositories that have already synced it."""
+REFRESH_RETRY_HOURS = 3
+REFRESH_TRIES = 2
+
+
+def sync_waiting(repo_full, token):
+    """Whether a run of this workflow is waiting to start. A new dispatch would cancel it."""
+    out = gh(["run", "list", "--repo", repo_full, "--workflow", SYNC_WORKFLOW, "--json", "status", "--limit", "20"],
+             token)
+    return any(r.get("status") in ("queued", "pending", "waiting", "requested") for r in json.loads(out or "[]"))
+
+
+def request_conflict_refreshes(prs, requested, repo_full, token, now=None):
+    """Start a sync for each SDK with a spec-sync PR that conflicts with its default branch.
+
+    The hourly status run plans no jobs, so it starts a sync of that SDK, whose
+    plan gives the PR a refresh job (see refresh_units). requested maps a PR's URL
+    to {sha, at, tries}: the head commit a refresh was asked for, when, and how
+    many times. A PR still at that commit REFRESH_RETRY_HOURS later is asked for
+    again, because the run can be lost (a newer dispatch replaces a waiting one),
+    plan nothing, or fail. After REFRESH_TRIES requests it goes to a person (see
+    attention_items). A PR that can't be refreshed at all (refresh_problem) goes
+    to a person straight away. While another run of the workflow is waiting to
+    start, nothing is dispatched, since that would cancel it.
+
+    Returns the updated map, keeping only PRs that still conflict, and the
+    records of any repository that couldn't be read.
+    """
+    now = now or dt.datetime.now(dt.UTC)
+    kept, due = {}, []
+    for repo in ALL_REPOS:
+        if prs.get(repo) is None:
+            kept.update({url: r for url, r in requested.items() if f"/{repo}/pull/" in url})
+            continue
+        for pr in prs[repo]:
+            if not (pr.get("conflicts") and pr.get("branch", "").startswith("spec-sync/")) or pr.get("refresh_problem"):
+                continue
+            entry = requested.get(pr["url"]) or {}
+            same = isinstance(entry, dict) and entry.get("sha") == pr.get("head_sha")
+            tries = int(entry.get("tries", 0)) if same else 0
+            if same:
+                try:
+                    asked = dt.datetime.strptime(entry.get("at", ""), ISO_FORMAT).replace(tzinfo=dt.UTC)
+                except ValueError:
+                    asked = None
+                if asked and now - asked < dt.timedelta(hours=REFRESH_RETRY_HOURS):
+                    kept[pr["url"]] = entry
+                    pr["refresh_requested"] = True
+                    continue
+                if tries >= REFRESH_TRIES:
+                    kept[pr["url"]] = entry
+                    pr["refresh_failed"] = True
+                    continue
+            due.append((repo, pr, tries))
+            if same:
+                kept[pr["url"]] = entry
+    if not due:
+        return kept
+    names = ",".join(short(r) for r in ALL_REPOS if r in {repo for repo, _, _ in due})
+    try:
+        if sync_waiting(repo_full, token):
+            print(f"Not starting a sync of {names} to refresh PRs that conflict with their default branch: another "
+                  "run is waiting to start. Asking again next hour.")
+            return kept
+        gh(["workflow", "run", SYNC_WORKFLOW, "--repo", repo_full, "-f", f"repos={names}"], token)
+    except SpecSyncError as e:
+        print(f"::warning::Could not start a sync to refresh the PRs that conflict with their default branch "
+              f"in {names}: {e}")
+        return kept
+    print(f"Started a sync of {names} to refresh the PRs that conflict with their default branch")
+    for _, pr, tries in due:
+        kept[pr["url"]] = {"sha": pr.get("head_sha"), "at": now.strftime(ISO_FORMAT), "tries": tries + 1}
+        pr["refresh_requested"] = True
+    return kept
+
+
+def render_status_issue(*, prs, runs, pending, last_processed, run_url, now, synced=None, refreshes=None):
+    """synced maps a pending tag to the number of repositories that have already synced it.
+
+    refreshes maps a conflicting PR's URL to the head commit a refresh was asked for
+    (see request_conflict_refreshes). It's kept in the issue's marker.
+    """
     state = {"runs": runs}
+    if refreshes:
+        state["refreshes"] = refreshes
     synced = synced or {}
 
     def pending_text(tag):
@@ -1956,6 +2090,13 @@ def render_status_issue(*, prs, runs, pending, last_processed, run_url, now, syn
                 cell += f", behind the spec (written against `{pr['spec_tag']}`), " + (
                     "can't be refreshed automatically: refresh it by hand" if pr.get("refresh_problem")
                     else "waiting for the next sync")
+            if pr.get("conflicts"):
+                cell += ", conflicts with the default branch, " + (
+                    "the refresh didn't fix it: resolve it by hand" if pr.get("refresh_failed")
+                    else "can't be refreshed automatically: resolve it by hand" if pr.get("refresh_problem")
+                    else "refreshing" if pr.get("refresh_requested")
+                    else "waiting to refresh" if pr.get("branch", "").startswith("spec-sync/")
+                    else "resolve it by hand")
             cells.append(cell)
         rolling = next((p for p in repo_prs if p["branch"] == ROLLING_BRANCH), None)
         spec_tag = (rolling or {}).get("spec_tag") or last_processed or ""
@@ -2011,10 +2152,17 @@ def attention_items(prs):
     for repo in ALL_REPOS:
         for pr in prs.get(repo) or []:
             if pr.get("refresh_problem"):
-                items.append(f"{pr['url']}: it is behind the spec and can't be refreshed automatically, because "
+                why = "is behind the spec" if pr.get("behind") else "conflicts with its default branch"
+                items.append(f"{pr['url']}: it {why} and can't be refreshed automatically, because "
                              f"{pr['refresh_problem']}. Refresh it by hand.")
             elif pr.get("gaps") and not pr.get("behind"):
                 items.append(f"{pr['url']}: it has gaps Claude couldn't fill. Finish it by hand.")
+            if pr.get("refresh_failed"):
+                items.append(f"{pr['url']}: it conflicts with its default branch and a refresh didn't fix it. "
+                             "Merge the default branch in and resolve the conflicts by hand.")
+            elif pr.get("conflicts") and pr.get("branch", "").startswith(PORT_BRANCH_PREFIX):
+                items.append(f"{pr['url']}: it conflicts with its default branch, and port PRs aren't refreshed. "
+                             "Merge the default branch in and resolve the conflicts by hand.")
     return items, all(prs.get(repo) is not None for repo in ALL_REPOS)
 
 
@@ -2693,9 +2841,11 @@ def main(argv=None):
                           "Start it by hand.")
                 else:
                     print("Started the release train for the merged changes")
-            results = [read_json(p, {}) for p in sorted(Path(args.results_dir).glob("**/job-result.json"))]
             issue = find_status_issue(repo_full, issue_token)
-            previous = read_marker(issue["body"], ISSUE_MARKER).get("runs", {}) if issue else {}
+            marker = read_marker(issue["body"], ISSUE_MARKER) if issue else {}
+            refreshes = request_conflict_refreshes(prs, marker.get("refreshes") or {}, repo_full, issue_token)
+            results = [read_json(p, {}) for p in sorted(Path(args.results_dir).glob("**/job-result.json"))]
+            previous = marker.get("runs", {})
             now = now_utc()
             # Port jobs don't change an SDK's spec-sync status.
             runs = update_last_runs(previous, [r for r in results if r.get("repo") and r.get("kind") != PORT_KIND],
@@ -2705,7 +2855,8 @@ def main(argv=None):
             body = render_status_issue(prs=prs, runs=runs, pending=[r["tag"] for r in pending],
                                        last_processed=processed[-1]["tag"] if processed else "",
                                        run_url=args.run_url, now=now,
-                                       synced={r["tag"]: len(processed_repos(r) & set(ALL_REPOS)) for r in pending})
+                                       synced={r["tag"]: len(processed_repos(r) & set(ALL_REPOS)) for r in pending},
+                                       refreshes=refreshes)
             number = write_status_issue(repo_full, issue_token, body, issue, args.body_file)
             print(f"Updated status issue #{number}")
             webhook = os.environ.get("SLACK_WEBHOOK_URL", "")

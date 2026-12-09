@@ -1,5 +1,6 @@
 """Tests for scripts/spec_sync/spec_sync.py. Run: python3 -m unittest discover -s tests"""
 
+import datetime as dt
 import json
 import os
 import subprocess
@@ -394,6 +395,23 @@ class PlanTest(unittest.TestCase):
         (u,) = p["matrix"]["include"]
         self.assertEqual((u["repo"], u["base_tag"], u["spec_tag"], u["refresh"]), ("smileid-sdk-go", "v3.10.0", "v3.12.0", True))
 
+    def test_a_pr_that_conflicts_with_main_is_refreshed_though_it_matches_the_spec(self):
+        # A PR merged by hand moved main under python#66, which matched the spec, so nothing refreshed it.
+        open_prs = {"smileid-sdk-python": [
+            {"branch": "spec-sync/rolling", "kind": "rolling", "spec_tag": "v3.12.0", "conflicts": True},
+            {"branch": "spec-sync/aml", "kind": "scoped", "spec_tag": "v3.12.0", "scope": "AML", "conflicts": False},
+            {"branch": "spec-sync/odd", "kind": "unknown", "spec_tag": "v3.12.0", "conflicts": True}]}
+        with mock.patch("builtins.print") as printed:
+            p = s.plan([], latest_api_tag="v3.12.0", open_prs=open_prs)
+        (u,) = p["matrix"]["include"]
+        self.assertEqual((u["repo"], u["branch"], u["base_tag"], u["spec_tag"], u["refresh"]),
+                         ("smileid-sdk-python", "spec-sync/rolling", "v3.12.0", "v3.12.0", True))
+        self.assertTrue(any("conflicts with the default branch but was not refreshed" in str(m)
+                            for m in printed.call_args_list))
+        p = s.plan([], latest_api_tag="v3.12.0", open_prs={"smileid-sdk-go": [
+            {"branch": "spec-sync/rolling", "kind": "rolling", "spec_tag": "", "conflicts": True}]})
+        self.assertEqual([(u["base_tag"], u["spec_tag"]) for u in p["matrix"]["include"]], [("v3.12.0", "v3.12.0")])
+
     def test_refresh_skips_what_it_cannot_or_need_not_do(self):
         open_prs = {"smileid-sdk-go": [
             {"branch": "spec-sync/aml", "kind": "scoped", "spec_tag": "v3.10.0", "scope": ""},
@@ -597,7 +615,7 @@ class PlanTest(unittest.TestCase):
         marker = s.write_marker(s.PR_MARKER, {"spec_tag": "v3.10.0", "kind": "scoped", "scope": "AML"})
         self.assertEqual(s.open_pr_info({"number": 1, "url": "u", "headRefName": "spec-sync/aml", "body": marker}),
                          {"number": 1, "url": "u", "branch": "spec-sync/aml", "kind": "scoped",
-                          "spec_tag": "v3.10.0", "scope": "AML"})
+                          "spec_tag": "v3.10.0", "scope": "AML", "conflicts": False})
         # PRs opened before the marker recorded the scope or the kind.
         legacy = s.write_marker(s.PR_MARKER, {"spec_tag": "v3.10.0"})
         info = s.open_pr_info({"headRefName": "spec-sync/aml-operations", "body": legacy,
@@ -607,6 +625,10 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(s.open_pr_info({"headRefName": "spec-sync/breaking-v3.9.0", "body": ""})["kind"], "breaking")
         self.assertEqual(s.open_pr_info({"headRefName": "spec-sync/backfill", "body": ""})["kind"], "backfill")
         self.assertEqual(s.open_pr_info({"headRefName": "spec-sync/x", "body": "", "title": "Other"})["scope"], "")
+        self.assertTrue(s.open_pr_info({"headRefName": "spec-sync/rolling", "body": "", "mergeable": "CONFLICTING"})
+                        ["conflicts"])
+        self.assertFalse(s.open_pr_info({"headRefName": "spec-sync/rolling", "body": "", "mergeable": "UNKNOWN"})
+                         ["conflicts"])
 
     def test_list_open_prs(self):
         listed = [{"number": 1, "headRefName": "spec-sync/rolling", "isCrossRepository": False, "author": BOT_AUTHOR, "body": ""},
@@ -1268,6 +1290,98 @@ def every_sdk(make):
     return prs
 
 
+class ConflictRefreshTest(unittest.TestCase):
+    NOW = dt.datetime(2026, 12, 9, 17, 0, tzinfo=dt.UTC)
+
+    def prs(self):
+        prs = {repo: [] for repo in s.ALL_REPOS}
+        prs["smileid-sdk-python"] = [ready_pr(66, url="https://github.com/o/smileid-sdk-python/pull/66",
+                                              merge_state="DIRTY", conflicts=True)]
+        prs["smileid-sdk-go"] = [ready_pr(67)]
+        prs["smileid-sdk-rust"] = [ready_pr(39, branch="parity-port/ruby-64", merge_state="DIRTY", conflicts=True)]
+        return prs
+
+    def asked(self, hours_ago, tries=1, sha=SHA):
+        at = (self.NOW - dt.timedelta(hours=hours_ago)).strftime(s.ISO_FORMAT)
+        return {"https://github.com/o/smileid-sdk-python/pull/66": {"sha": sha, "at": at, "tries": tries}}
+
+    def run_it(self, prs, requested, fail=False, waiting=False):
+        calls = []
+
+        def fake_gh(args, token, **kwargs):
+            calls.append(args)
+            if args[:2] == ["run", "list"]:
+                return json.dumps([{"status": "queued" if waiting else "completed"}])
+            if fail:
+                raise s.SpecSyncError("nope")
+            return ""
+
+        with mock.patch.object(s, "gh", fake_gh), mock.patch("builtins.print"):
+            kept = s.request_conflict_refreshes(prs, requested, "o/r", "tok", now=self.NOW)
+        return kept, [c for c in calls if c[:2] == ["workflow", "run"]]
+
+    def test_starts_one_sync_for_conflicting_spec_sync_prs(self):
+        prs = self.prs()
+        kept, calls = self.run_it(prs, {})
+        # Only the spec-sync PR: port PRs aren't refreshed, so they go to a person.
+        self.assertEqual(calls, [["workflow", "run", s.SYNC_WORKFLOW, "--repo", "o/r", "-f", "repos=python"]])
+        self.assertEqual(kept, self.asked(0))
+        self.assertTrue(prs["smileid-sdk-python"][0]["refresh_requested"])
+        items, _ = s.attention_items(prs)
+        self.assertEqual(len(items), 1)
+        self.assertTrue(items[0].startswith("u39: it conflicts with its default branch, and port PRs aren't refreshed"))
+
+    def test_asks_again_after_a_while_then_hands_it_to_a_person(self):
+        # Asked an hour ago for this commit: the sync may still be on its way.
+        prs = self.prs()
+        kept, calls = self.run_it(prs, self.asked(1))
+        self.assertEqual((kept, calls), (self.asked(1), []))
+        self.assertTrue(prs["smileid-sdk-python"][0]["refresh_requested"])
+        # Still at that commit hours later: the run was lost, planned nothing or failed, so ask again.
+        kept, calls = self.run_it(self.prs(), self.asked(4))
+        self.assertEqual((kept, len(calls)), (self.asked(0, tries=2), 1))
+        # Still there after the second try: a person resolves it.
+        prs = self.prs()
+        kept, calls = self.run_it(prs, self.asked(4, tries=2))
+        self.assertEqual((kept, calls), (self.asked(4, tries=2), []))
+        self.assertTrue(prs["smileid-sdk-python"][0]["refresh_failed"])
+        items, _ = s.attention_items(prs)
+        self.assertTrue(items[0].startswith(
+            "https://github.com/o/smileid-sdk-python/pull/66: it conflicts with its default branch and a refresh "
+            "didn't fix it"))
+        # A new commit that conflicts again starts over, and a PR that no longer conflicts is forgotten.
+        prs = self.prs()
+        prs["smileid-sdk-python"][0]["head_sha"] = OTHER_SHA
+        kept, calls = self.run_it(prs, {**self.asked(4, tries=2), "https://github.com/o/smileid-sdk-go/pull/1": {}})
+        self.assertEqual((kept, len(calls)), (self.asked(0, sha=OTHER_SHA), 1))
+
+    def test_waits_for_a_queued_run_and_retries_a_failed_dispatch(self):
+        for kwargs in ({"waiting": True}, {"fail": True}):
+            prs = self.prs()
+            kept, _ = self.run_it(prs, {}, **kwargs)
+            self.assertEqual(kept, {})
+            self.assertNotIn("refresh_requested", prs["smileid-sdk-python"][0])
+
+    def test_leaves_what_it_cannot_refresh_and_keeps_unread_repositories(self):
+        prs = self.prs()
+        prs["smileid-sdk-python"][0]["refresh_problem"] = "its branch name is not a plain spec-sync/<name>"
+        kept, calls = self.run_it(prs, {})
+        self.assertEqual((kept, calls), ({}, []))
+        prs = self.prs()
+        prs["smileid-sdk-python"] = None
+        kept, calls = self.run_it(prs, self.asked(9, tries=2))
+        self.assertEqual((kept, calls), (self.asked(9, tries=2), []))
+
+    def test_the_status_issue_shows_conflicts(self):
+        prs = self.prs()
+        prs["smileid-sdk-python"][0]["refresh_requested"] = True
+        body = s.render_status_issue(prs=prs, runs={}, pending=[], last_processed="", run_url=RUN, now=NOW,
+                                     refreshes=self.asked(0))
+        self.assertIn("ready, checks green, conflicts with the default branch, refreshing", body)
+        self.assertIn("[#39](u39) ready, checks green, conflicts with the default branch, resolve it by hand", body)
+        self.assertEqual(s.read_marker(body, s.ISSUE_MARKER)["refreshes"], self.asked(0))
+
+
 class MergeApprovedSetsTest(unittest.TestCase):
     def setUp(self):
         self.state = Path(tempfile.mkdtemp())
@@ -1290,6 +1404,17 @@ class MergeApprovedSetsTest(unittest.TestCase):
             {"state": "APPROVED", "author": {"login": "app/smile-bot"}}]}))
         self.assertFalse(s.human_approved({"reviewDecision": "APPROVED", "latestReviews": [
             person, {"state": "CHANGES_REQUESTED", "author": {"login": "ayinloya"}}]}))
+
+    def test_a_set_that_is_not_ready_says_why(self):
+        prs = every_sdk(ready_pr)
+        prs["smileid-sdk-python"] = [ready_pr(9, merge_state="DIRTY", conflicts=True)]
+        with mock.patch("builtins.print") as printed:
+            self.assertEqual(s.approved_sets(prs, self.state), [])
+        self.assertIn("Not merging spec sync yet: u9 (conflicts with the default branch)",
+                      [str(c.args[0]) for c in printed.call_args_list])
+        self.assertEqual(s.merge_blockers(ready_pr(1, draft=True, approved=False, checks="pending")),
+                         ["draft", "checks pending", "not approved by a person"])
+        self.assertEqual(s.merge_blockers(ready_pr(1, merge_state="BLOCKED")), ["merge state BLOCKED"])
 
     def test_a_complete_approved_spec_sync_set_is_ready(self):
         prs = every_sdk(ready_pr)
