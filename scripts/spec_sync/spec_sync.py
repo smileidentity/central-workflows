@@ -1227,7 +1227,8 @@ def prepare(*, u, repo, workdir, ctx, state_dir, template, token, read_token, so
         kind_note += (
             "\n\nThis run brings the open pull request up to date with the default branch, which changed under "
             f"it. The pull request already matches the spec at `{u['spec_tag']}`, so there is no spec change to "
-            "make: resolve the merge conflicts, keeping the work of both sides, and change nothing else."
+            "make: resolve the merge conflicts, keeping the work of both sides, and change nothing else, except "
+            "to move changelog entries out of `CHANGELOG.md` as the changelog note says."
         )
     elif u.get("refresh"):
         kind_note += (
