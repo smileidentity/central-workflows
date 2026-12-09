@@ -73,6 +73,12 @@ COVERAGE_EXCLUSIONS = re.compile(
     re.IGNORECASE,
 )
 CONFLICT_MARKER = re.compile(r"^(<{7}|>{7}|={7})( |$)")
+# An SDK's changelog entries go in changelog.d/<name>.<section>.md, which the
+# release train folds into CHANGELOG.md when it releases. A PR that edits
+# CHANGELOG.md itself can merge its entries into a section that was released
+# while it was open. Keep this in step with FRAGMENT_RE in release_train.py.
+FRAGMENT_DIR = "changelog.d"
+FRAGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.(added|changed|deprecated|removed|fixed|security)\.md$")
 
 
 class SpecSyncError(Exception):
@@ -982,11 +988,36 @@ def added_lines(diff):
             yield current, line[1:]
 
 
+def fragment_name(branch):
+    """The changelog fragment name for a branch: spec-sync/rolling gives spec-sync-rolling."""
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", branch).strip("-.") or "spec-sync"
+
+
+def changelog_note(branch):
+    name = fragment_name(branch)
+    return (
+        "Changelog: never edit `CHANGELOG.md`. Write this pull request's entries in "
+        f"`{FRAGMENT_DIR}/{name}.<section>.md`, one file per section, where the section is `added`, "
+        "`changed`, `deprecated`, `removed`, `fixed` or "
+        f"`security`, for example `{FRAGMENT_DIR}/{name}.added.md`. A fragment holds only the entries, in the "
+        "list style `CHANGELOG.md` uses, with no heading: the release train adds them under `## [Unreleased]` "
+        "when it releases, and the section decides the version bump. If those files already exist on this "
+        "branch, update them so they describe the whole pull request. If this branch changes `CHANGELOG.md`, "
+        "move its entries into the fragments, so the pull request leaves `CHANGELOG.md` as it is on the "
+        "default branch."
+    )
+
+
 def guard_problems(changed_files, diff):
     problems = []
     for name in changed_files:
         if name.startswith(".github/"):
             problems.append(f"{name}: spec-sync may not change files under .github/")
+        if name == "CHANGELOG.md":
+            problems.append(f"{name}: changelog entries go in {FRAGMENT_DIR}/<name>.<section>.md, not in CHANGELOG.md")
+        if name.startswith(f"{FRAGMENT_DIR}/") and not FRAGMENT_RE.match(name.removeprefix(f"{FRAGMENT_DIR}/")):
+            problems.append(f"{name}: a changelog fragment is named {FRAGMENT_DIR}/<name>.<section>.md, where the "
+                            "section is added, changed, deprecated, removed, fixed or security")
     for name, line in added_lines(diff):
         if COVERAGE_EXCLUSIONS.search(line):
             problems.append(f"{name}: adds a coverage exclusion: {line.strip()[:120]}")
@@ -1240,7 +1271,8 @@ def prepare(*, u, repo, workdir, ctx, state_dir, template, token, read_token, so
             f"Merging `{default}` into this branch left conflicts. Resolve every conflict marker first and "
             "`git add` the resolved files, but do not commit." if conflict else ""
         ),
-        "repo_note": FIXTURES_NOTE if repo == FIXTURES_REPO else SDK_NOTE.format(ctx=ctx),
+        "repo_note": (FIXTURES_NOTE if repo == FIXTURES_REPO
+                      else SDK_NOTE.format(ctx=ctx) + "\n\n" + changelog_note(branch)),
         "spec_changes_note": ("" if u["kind"] == "backfill" and not u.get("refresh")
                               else spec_changes_note(u, ctx, repo)),
         "coverage_note": (backfill_note(u, ctx, repo, workdir) if u["kind"] == "backfill"
@@ -2622,7 +2654,7 @@ def prepare_port(*, u, repo, workdir, ctx, template, source_token, default, defa
             f"Merging `{default}` into this branch left conflicts. Resolve every conflict marker first and "
             "`git add` the resolved files, but do not commit." if conflict else ""
         ),
-        "repo_note": PORT_SDK_NOTE.format(ctx=ctx),
+        "repo_note": PORT_SDK_NOTE.format(ctx=ctx) + "\n\n" + changelog_note(u["branch"]),
     }
     (ctx / "TASK.md").write_text(render_task(template, values))
     return {"repo": repo, "default": default, "base": base, "default_sha": default_sha, "pr": pr,

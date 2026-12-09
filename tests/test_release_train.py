@@ -68,6 +68,53 @@ class ChangelogTest(unittest.TestCase):
         self.assertEqual(t.needed_part("### Fixed\n\n- x", [{"number": 1}]), "major")
 
 
+class FragmentTest(unittest.TestCase):
+    def test_fragments_fold_into_the_unreleased_sections(self):
+        log = changelog("Fixed", "Notes")
+        notes = t.pending_notes(log, {"b.added.md": "- Second added.\n", "a.added.md": "- First added.\n  More.\n",
+                                      "c.fixed.md": "- Another fix.\n- And one more.\n"})
+        self.assertEqual(notes, "### Added\n\n- First added.\n  More.\n- Second added.\n\n"
+                                "### Fixed\n\n- Fixed entry.\n- Another fix.\n- And one more.\n\n"
+                                "### Notes\n\n- Notes entry.")
+        self.assertEqual(t.needed_part(notes, []), "minor")
+
+    def test_no_fragments_leaves_the_notes_alone(self):
+        self.assertEqual(t.pending_notes(changelog("Fixed"), {}), "### Fixed\n\n- Fixed entry.")
+        self.assertEqual(t.pending_notes(changelog(), {}), "")
+
+    def test_fragments_alone_need_a_release(self):
+        notes = t.pending_notes(changelog(), {"x.security.md": "- Patched.\n"})
+        self.assertEqual(notes, "### Security\n\n- Patched.")
+        self.assertEqual(t.needed_part(notes, []), "patch")
+
+    def test_a_section_heading_in_another_case_is_merged(self):
+        log = "## [Unreleased]\n\n### added\n\n- Old.\n"
+        self.assertEqual(t.pending_notes(log, {"x.added.md": "- New."}), "### added\n\n- Old.\n- New.")
+
+    def test_bad_fragments(self):
+        for name, text, error in (
+            ("x.md", "- a", "isn't named"),
+            ("x.notes.md", "- a", "isn't named"),
+            (".x.added.md", "- a", "isn't named"),
+            ("x.added.txt", "- a", "isn't named"),
+            ("x.added.md", " \n", "is empty"),
+            ("x.added.md", "### Added\n\n- a", "has a heading"),
+            ("x.added.md", "- a\n## [13.0.0]", "has a heading"),
+        ):
+            with self.subTest(name=name, text=text), self.assertRaisesRegex(t.TrainError, error):
+                t.pending_notes(changelog(), {name: text})
+        self.assertEqual(t.check_fragment("python-66.v3.1271.0.changed.md", "- a"), "Changed")
+
+    def test_replace_unreleased(self):
+        log = changelog("Fixed")
+        replaced = t.replace_unreleased(log, "### Added\n\n- New.")
+        self.assertEqual(replaced, "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- New.\n\n"
+                                   "## [13.2.0] - 2026-11-24\n\n### Added\n\n- Old.\n")
+        self.assertEqual(t.replace_unreleased("## [Unreleased]\n", "- a"), "## [Unreleased]\n\n- a\n\n")
+        with self.assertRaisesRegex(t.TrainError, "2 '## \\[Unreleased\\]' headings"):
+            t.replace_unreleased("## [Unreleased]\n## [Unreleased]\n", "- a")
+
+
 class CadenceTest(unittest.TestCase):
     def test_defaults_and_overrides(self):
         cadences = t.parse_cadence("daily", '{"rust": "weekly"}')
@@ -107,7 +154,13 @@ class PlanTest(unittest.TestCase):
         self.assertEqual([u["repo"] for u in result["units"]], ["smileid-sdk-go", "smileid-sdk-java"])
         self.assertTrue(all(u["version"] == "13.3.0" for u in result["units"]))
         self.assertEqual(result["units"][1]["current"], "13.1.0")
-        self.assertEqual(result["skipped"]["smileid-sdk-js"], "nothing under Unreleased")
+        self.assertEqual(result["skipped"]["smileid-sdk-js"], "nothing under Unreleased or in changelog.d")
+
+    def test_fragments_count_as_unreleased_changes(self):
+        sdks = {repo: sdk("13.2.0") for repo in t.SDK_REPOS}
+        sdks["smileid-sdk-ruby"]["fragments"] = {"spec-sync-rolling.added.md": "- New field."}
+        result = self.plan(sdks)
+        self.assertEqual((result["version"], [u["repo"] for u in result["units"]]), ("13.3.0", ["smileid-sdk-ruby"]))
 
     def test_patch_only(self):
         sdks = {repo: sdk("13.2.0") for repo in t.SDK_REPOS}
@@ -400,6 +453,8 @@ class PlanTest(unittest.TestCase):
 
         def fake_gh(args, token, **kw):
             calls.append(args)
+            if args[1].endswith("/contents/changelog.d"):
+                return 1, "", "gh: Not Found (HTTP 404)"
             if args[0] == "pr":
                 return json.dumps(prs if "open" in args else [])
             return changelog_api if "contents/CHANGELOG.md" in args[1] else "2026-11-24T00:00:00Z"
@@ -435,6 +490,32 @@ class PlanTest(unittest.TestCase):
         info, calls = self.fetch(prs, notes=False)
         self.assertEqual((info["changelog"], info["breaking_prs"], info["tags"]), ("", [], ["v13.0.0", "v13.2.0"]))
         self.assertEqual([c for c in calls if c[0] == "api"], [])
+
+    def fetch_fragments(self, listing, files=None, error=""):
+        files = files or {}
+
+        def fake_gh(args, token, check=True, **kw):
+            path = args[1].removeprefix("repos/smileidentity/smileid-sdk-go/contents/")
+            if path == "changelog.d":
+                return (1, "", error) if error else (0, json.dumps(listing), "")
+            text = files[path.removeprefix("changelog.d/")]
+            return json.dumps({"content": t.base64.b64encode(text.encode()).decode()})
+
+        with mock.patch.object(t, "gh", fake_gh):
+            return t.fetch_fragments("smileid-sdk-go", "tok")
+
+    def test_fetch_fragments(self):
+        self.assertEqual(self.fetch_fragments(None, error="gh: Not Found (HTTP 404)"), {})
+        with self.assertRaisesRegex(t.TrainError, "could not list changelog.d: boom"):
+            self.fetch_fragments(None, error="boom")
+        listing = [{"name": "a.fixed.md", "type": "file"}]
+        self.assertEqual(self.fetch_fragments(listing, {"a.fixed.md": "- Fix."}), {"a.fixed.md": "- Fix."})
+        with self.assertRaisesRegex(t.TrainError, "isn't a plain file"):
+            self.fetch_fragments([{"name": "a.fixed.md", "type": "symlink"}])
+        with self.assertRaisesRegex(t.TrainError, "isn't named"):
+            self.fetch_fragments([{"name": "README.md", "type": "file"}], {"README.md": "About fragments"})
+        with self.assertRaisesRegex(t.TrainError, "isn't a directory"):
+            self.fetch_fragments({"name": "changelog.d", "type": "file"})
 
     def test_fetch_for_plan_reads_notes_only_for_sdks_this_run_may_release(self):
         seen = {}
@@ -786,6 +867,7 @@ class PrepareTest(unittest.TestCase):
         shutil.rmtree(bump_dir, ignore_errors=True)
         shutil.rmtree(out, ignore_errors=True)
         t.clone_sdk("smileid-sdk-go", str(bump_dir))
+        t.fold_fragments(str(bump_dir))
         t.make_patch(u=self.unit, workdir=str(bump_dir), out=str(out), today="2026-11-25")
         return out
 
@@ -817,6 +899,31 @@ class PrepareTest(unittest.TestCase):
         self.assertEqual((marker["major"], marker["head_sha"]), (False, sha))
         self.assertIn(["api", "-X", "POST", "repos/smileidentity/smileid-sdk-go/pulls/9/requested_reviewers",
                        "-f", "reviewers[]=alice"], self.gh_calls)
+
+    def test_folds_changelog_fragments_into_the_release(self):
+        (self.seed / "changelog.d").mkdir()
+        (self.seed / "changelog.d" / "port-ruby-64.fixed.md").write_text("- A ported fix.\n")
+        (self.seed / "changelog.d" / "spec-sync-rolling.added.md").write_text("- A new field.\n")
+        self.push_seed("fragments")
+        self.prepare()
+        sha = self.remote("refs/heads/release/v13.3.0")[0]
+        log = sh(["git", "show", f"{sha}:CHANGELOG.md"], self.origin)
+        self.assertEqual(t.unreleased(log), "### Added\n\n- Added entry.\n- A new field.\n\n"
+                                            "### Fixed\n\n- A ported fix.")
+        self.assertEqual(sh(["git", "ls-tree", "--name-only", sha], self.origin).split(),
+                         ["CHANGELOG.md", "VERSION", "scripts"])
+        create = next(c for c in self.gh_calls if c[:2] == ["pr", "create"])
+        self.assertIn("- A ported fix.", create[create.index("--body") + 1])
+
+    def test_never_reads_a_fragment_through_a_symlink(self):
+        secret = self.tmp / "secret.txt"
+        secret.write_text("token\n")
+        (self.seed / "changelog.d").mkdir()
+        os.symlink(secret, self.seed / "changelog.d" / "x.added.md")
+        self.push_seed("symlink")
+        with self.assertRaisesRegex(t.TrainError, "isn't a plain file"):
+            self.bump_job()
+        self.assertEqual(self.remote("refs/heads/release/v13.3.0"), [])
 
     def test_bump_script_and_its_git_config_stay_in_the_bump_job(self):
         # The script plants a clean filter and a proxy in .git/config. They stay in
