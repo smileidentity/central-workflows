@@ -4,9 +4,10 @@ name: SDK release train
 #
 # Once a day, the plan job finds the SDKs that are due a release under
 # SDK_RELEASE_CADENCE (and SDK_RELEASE_CADENCE_OVERRIDES) and have entries under
-# Unreleased in CHANGELOG.md. It picks one version for the run: the highest bump
-# those SDKs need, applied to the highest version any SDK has released, unless
-# a batch is still landing. The bump jobs run each SDK's
+# Unreleased in CHANGELOG.md or in changelog.d fragments. It picks one version
+# for the run: the highest bump those SDKs need, applied to the highest version
+# any SDK has released, unless a batch is still landing. The bump jobs fold the
+# fragments into CHANGELOG.md and run each SDK's
 # scripts/bump-version.sh at that version with no write token, and the publish
 # jobs, which never run SDK code, push the change and open or update one release
 # PR per SDK.
@@ -125,7 +126,7 @@ jobs:
           owner: smileidentity
           repositories: ${{ matrix.repo }}
           permission-contents: read
-      - name: Clone the SDK
+      - name: Clone the SDK and fold its changelog fragments into CHANGELOG.md
         env:
           UNIT: ${{ toJSON(matrix) }}
           READ_TOKEN: ${{ steps.read-token.outputs.token }}

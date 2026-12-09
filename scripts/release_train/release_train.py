@@ -8,7 +8,8 @@ nothing to release skip that number.
 
 Subcommands:
   plan     work out which SDKs are due a release, and the shared version
-  clone    clone an SDK for the bump job (the only step there with a token, read-only)
+  clone    clone an SDK for the bump job (the only step there with a token, read-only),
+           and fold its changelog.d fragments into Unreleased in CHANGELOG.md
   bump     run the SDK's bump script with no token and write the change as a patch
   publish  apply the patch to a fresh clone, push it and open or update the release PR
   land     merge an approved, green batch of release PRs, then tag every
@@ -155,6 +156,124 @@ def unreleased(changelog):
     return "\n".join(lines).strip()
 
 
+# Each PR adds its changelog entries as a fragment, changelog.d/<name>.<section>.md,
+# instead of editing CHANGELOG.md. PRs then never conflict over the changelog,
+# and an entry can't merge into a section that was released while its PR was
+# open. The train folds the fragments into Unreleased before it runs the SDK's
+# bump script, so the release commit deletes them.
+FRAGMENT_DIR = "changelog.d"
+SECTIONS = ("Added", "Changed", "Deprecated", "Removed", "Fixed", "Security")
+FRAGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.(" + "|".join(s.lower() for s in SECTIONS) + r")\.md$")
+
+
+def check_fragment(name, text):
+    """The section a fragment belongs in. Raises TrainError unless it is a well-formed fragment."""
+    match = FRAGMENT_RE.match(name)
+    if not match:
+        raise TrainError(f"{FRAGMENT_DIR}/{name} isn't named <name>.<section>.md, where the section is one of "
+                         f"{', '.join(s.lower() for s in SECTIONS)}")
+    if not text.strip():
+        raise TrainError(f"{FRAGMENT_DIR}/{name} is empty")
+    if re.search(r"^#{1,3}\s", text, re.MULTILINE):
+        raise TrainError(f"{FRAGMENT_DIR}/{name} has a heading. A fragment holds only entries: its file name "
+                         "gives the section")
+    return SECTIONS[[s.lower() for s in SECTIONS].index(match.group(1))]
+
+
+def pending_notes(changelog, fragments):
+    """The notes for the next release: Unreleased in CHANGELOG.md with the fragments folded in.
+
+    fragments maps each file name in changelog.d to its text. In each section,
+    entries already under Unreleased come first, then the fragments in name
+    order. Sections follow Keep a Changelog's order; any other section under
+    Unreleased comes after them.
+    """
+    notes = unreleased(changelog)
+    if not fragments:
+        return notes
+    intro, sections, current = [], {}, None
+    for line in notes.splitlines():
+        heading = re.match(r"^###\s+(.+?)\s*$", line)
+        if heading:
+            current = next((k for k in sections if k.lower() == heading.group(1).lower()), heading.group(1))
+            sections.setdefault(current, [])
+        elif current is None:
+            intro.append(line)
+        else:
+            sections[current].append(line)
+    for name in sorted(fragments):
+        section = check_fragment(name, fragments[name])
+        key = next((k for k in sections if k.lower() == section.lower()), section)
+        lines = sections.setdefault(key, [])
+        while lines and not lines[-1].strip():
+            lines.pop()
+        # Straight after the last entry, so the section stays one list.
+        lines.append(fragments[name].strip("\n"))
+    known = {s.lower(): s for s in SECTIONS}
+    order = ([k for s in SECTIONS for k in sections if k.lower() == s.lower()]
+             + [k for k in sections if k.lower() not in known])
+    parts = ["\n".join(intro).strip()] if "\n".join(intro).strip() else []
+    for key in order:
+        body = re.sub(r"\n{3,}", "\n\n", "\n".join(sections[key]).strip("\n"))
+        parts.append(f"### {key}\n\n{body}")
+    return "\n\n".join(parts)
+
+
+def replace_unreleased(changelog, notes):
+    """CHANGELOG.md with the text under '## [Unreleased]' replaced by notes."""
+    lines = changelog.splitlines(keepends=True)
+    starts = [i for i, line in enumerate(lines) if re.match(r"^## \[Unreleased\]\s*$", line)]
+    if len(starts) != 1:
+        raise TrainError(f"CHANGELOG.md has {len(starts)} '## [Unreleased]' headings, so the {FRAGMENT_DIR} "
+                         "fragments can't be folded in. It needs exactly one.")
+    start = starts[0]
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+    return "".join(lines[:start + 1]) + (f"\n{notes}\n\n" if notes else "\n") + "".join(lines[end:])
+
+
+def read_fragments(workdir, rev="HEAD"):
+    """The changelog fragments at rev, as {file name: text}. Read from git, never through the file system.
+
+    The clone is the SDK's code, and a symlink named like a fragment could
+    point at a secret, such as this process's environment. So only regular
+    files count, and git reads them. Anything else in changelog.d stops the
+    release.
+    """
+    code, out, _ = git(["ls-tree", "-z", f"{rev}:{FRAGMENT_DIR}"], cwd=workdir, check=False)
+    if code != 0:
+        return {}  # There is no changelog.d.
+    fragments = {}
+    for entry in (e for e in out.split("\0") if e):
+        meta, name = entry.split("\t", 1)
+        mode, kind = meta.split(" ")[:2]
+        if kind != "blob" or mode not in ("100644", "100755"):
+            raise TrainError(f"{FRAGMENT_DIR}/{name} isn't a plain file, so it can't be a changelog fragment")
+        fragments[name] = git(["show", f"{rev}:{FRAGMENT_DIR}/{name}"], cwd=workdir)
+        check_fragment(name, fragments[name])
+    return fragments
+
+
+def fold_fragments(workdir):
+    """Fold the clone's changelog fragments into Unreleased in CHANGELOG.md, and delete them.
+
+    The bump job does this in its clone before the SDK's bump script runs.
+    The script then moves Unreleased under the new version as it always has,
+    and the release commit carries the deletions. Returns the names folded in.
+    """
+    fragments = read_fragments(workdir)
+    if not fragments:
+        return []
+    path = os.path.join(workdir, "CHANGELOG.md")
+    if os.path.islink(path):
+        raise TrainError("CHANGELOG.md is a symlink, so the changelog fragments weren't folded into it")
+    changelog = git(["show", "HEAD:CHANGELOG.md"], cwd=workdir)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(replace_unreleased(changelog, pending_notes(changelog, fragments)))
+    # Removes the files too. A plain file at HEAD, so no symlink is followed.
+    git(["rm", "--quiet", "--", *(f"{FRAGMENT_DIR}/{name}" for name in sorted(fragments))], cwd=workdir)
+    return sorted(fragments)
+
+
 def needed_part(notes, breaking_prs):
     """The bump a set of unreleased notes needs, or None when there is nothing to release.
 
@@ -247,7 +366,7 @@ def plan(sdks, *, cadences, today, daily_run, manual, repos=""):
     """Choose the SDKs to release and the shared version.
 
     sdks maps each repository to {"tags": [...], "changelog": text,
-    "breaking_prs": [...], "open_versions": [...], "behind_versions": [...]};
+    "fragments": {name: text}, "breaking_prs": [...], "open_versions": [...], "behind_versions": [...]};
     open_versions are the versions of the train's open release PRs, and
     behind_versions those of them built on an older commit than the default
     branch. A repository that couldn't be read is missing. Returns {"version",
@@ -291,10 +410,10 @@ def plan(sdks, *, cadences, today, daily_run, manual, repos=""):
         if not due and not behind:
             skipped[repo] = f"cadence is {cadence}, not due"
             continue
-        notes = unreleased(info["changelog"])
+        notes = pending_notes(info["changelog"], info.get("fragments") or {})
         part = needed_part(notes, info["breaking_prs"])
         if part is None:
-            skipped[repo] = "nothing under Unreleased"
+            skipped[repo] = f"nothing under Unreleased or in {FRAGMENT_DIR}"
             continue
         mine = latest_release(info["tags"])
         # An SDK that already released the landing batch builds on that release,
@@ -409,9 +528,10 @@ def fetch_sdk(repo, token, bot, *, behind=False, notes=True):
 
     That is its tags, the versions of the train's open release PRs and, with
     behind, those built on an older commit than the default branch. With notes,
-    or when a PR is behind, it also reads CHANGELOG.md on the default branch and
-    the breaking PRs since the last tag. Without them, the changelog is empty,
-    which is fine for an SDK the run won't release: plan() skips it first.
+    or when a PR is behind, it also reads CHANGELOG.md and the changelog.d
+    fragments on the default branch, and the breaking PRs since the last tag.
+    Without them, the changelog is empty, which is fine for an SDK the run
+    won't release: plan() skips it first.
     """
     refs = run(["git", "ls-remote", f"{GIT_BASE}/{ORG}/{repo}.git", *(["HEAD"] if behind else []), "refs/tags/*"],
                env=git_auth_env(token))
@@ -423,12 +543,13 @@ def fetch_sdk(repo, token, bot, *, behind=False, notes=True):
     prs = open_release_prs(repo, token, bot)
     versions = [v for v in (pr_version(pr) for pr in prs) if v]
     behind_list = behind_versions(prs, head) if behind else []
-    info = {"tags": tags, "changelog": "", "breaking_prs": [], "open_versions": versions,
+    info = {"tags": tags, "changelog": "", "fragments": {}, "breaking_prs": [], "open_versions": versions,
             "behind_versions": behind_list}
     if not notes and not behind_list:
         return info
     content = json.loads(gh(["api", f"repos/{ORG}/{repo}/contents/CHANGELOG.md"], token))
     info["changelog"] = base64.b64decode(content["content"]).decode()
+    info["fragments"] = fetch_fragments(repo, token)
     latest = latest_release(tags)
     if latest:
         # The commit date of the last release; a PR labelled breaking that merged
@@ -439,6 +560,27 @@ def fetch_sdk(repo, token, bot, *, behind=False, notes=True):
                            or "[]")
         info["breaking_prs"] = [{"number": p["number"], "title": p["title"], "url": p["url"]} for p in found]
     return info
+
+
+def fetch_fragments(repo, token):
+    """The changelog fragments on the default branch, as {file name: text}. Raises TrainError on a bad one."""
+    code, out, err = gh(["api", f"repos/{ORG}/{repo}/contents/{FRAGMENT_DIR}"], token, check=False)
+    if code != 0:
+        if "404" in err or "Not Found" in err:
+            return {}
+        raise TrainError(f"could not list {FRAGMENT_DIR}: {err.strip()[-300:]}")
+    listing = json.loads(out or "[]")
+    if not isinstance(listing, list):
+        raise TrainError(f"{FRAGMENT_DIR} isn't a directory")
+    fragments = {}
+    for entry in listing:
+        name = entry.get("name", "")
+        if entry.get("type") != "file":
+            raise TrainError(f"{FRAGMENT_DIR}/{name} isn't a plain file, so it can't be a changelog fragment")
+        content = json.loads(gh(["api", f"repos/{ORG}/{repo}/contents/{FRAGMENT_DIR}/{name}"], token))
+        fragments[name] = base64.b64decode(content["content"]).decode()
+        check_fragment(name, fragments[name])
+    return fragments
 
 
 def fetch_for_plan(token, bot, cadences, *, today, daily_run, manual):
@@ -686,7 +828,7 @@ def publish(*, u, bundle, workdir, token, bot_name, bot_email, run_url, reviewer
                              "Close the PR, or reset its branch, and the next run carries on.")
     check_branch_is_ours(repo, branch, workdir, token, bot_name, existing)
     # The notes come from this job's own clone, never from the bundle.
-    notes = unreleased(git(["show", "HEAD:CHANGELOG.md"], cwd=workdir))
+    notes = pending_notes(git(["show", "HEAD:CHANGELOG.md"], cwd=workdir), read_fragments(workdir))
     if current:
         # Keep the PR's current commit, to put back if the PR can't be updated.
         git(["fetch", "--quiet", "origin", f"refs/heads/{branch}"], cwd=workdir, token=token)
@@ -1213,6 +1355,9 @@ def main(argv=None):
         elif args.command == "clone":
             u = json.loads(args.unit)
             clone_sdk(u["repo"], args.workdir, os.environ.get("READ_TOKEN", ""))
+            folded = fold_fragments(args.workdir)
+            if folded:
+                print(f"Folded {len(folded)} changelog fragment(s) into Unreleased: {', '.join(folded)}")
         elif args.command == "bump":
             runas = ()
             if args.run_as:

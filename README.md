@@ -265,16 +265,31 @@ A failed run opens an issue here labelled `red-lane:sdk-fixtures-personas` and `
 
 All seven V3 SDKs share one version number. `sdk-release-train.yml` releases only the SDKs with unreleased changes, all at the same version, and a person approves every release.
 
-1. At 07:00 UTC each day, after the spec sync, the plan job reads each SDK's tags and the `## [Unreleased]` section of its `CHANGELOG.md`. An SDK is released when it has entries there and its cadence is due.
+1. At 07:00 UTC each day, after the spec sync, the plan job reads each SDK's tags, the `## [Unreleased]` section of its `CHANGELOG.md` and its changelog fragments (see "Changelog entries" below). An SDK is released when it has entries in either and its cadence is due.
 2. The plan works out the bump each of those SDKs needs:
    - major if a PR labelled `breaking` merged since its last release
-   - minor if Unreleased has an Added or Deprecated section
+   - minor if Unreleased or a fragment has an Added or Deprecated section
    - patch otherwise
 3. It applies the highest of those bumps to the highest version any SDK has released. That is the version for the run. SDKs with nothing to release skip it, so an SDK can go from 13.1.0 straight to 13.3.0.
    - While a batch is still landing, its version is kept. An SDK whose release PR is still open is planned at that version again, and tags from that batch don't raise the base. So when one SDK of a v14.0.0 batch is merged and tagged, the others stay at v14.0.0, not v15.0.0.
    - A new SDK joins the open batch when its version covers what that SDK needs. Only a bigger bump moves the batch to a new version, which rebuilds its PRs.
-4. For each SDK, a bump job runs the SDK's own `scripts/bump-version.sh <version>` on its default branch and hands the change to a publish job as a patch. The publish job applies it to a fresh clone, pushes `release/v<version>` and opens one PR labelled `release`, or updates the open one. It asks the people in `SDK_RELEASE_REVIEWERS` to review, both when it opens the PR and when it rebuilds it. A release PR already at that version and built on the current default branch is left alone, so its approvals are kept. A release PR for an older version is closed. If the default branch moves while the bump job runs, the publish job pushes nothing. When the SDK has an open release PR at that version, it skips the SDK without failing the run, and the next hourly run rebuilds the PR. When it has none, the run fails, because nothing would try again until the SDK is next due.
+4. For each SDK, a bump job folds the fragments into Unreleased in `CHANGELOG.md` and deletes them, then runs the SDK's own `scripts/bump-version.sh <version>` on its default branch and hands the change to a publish job as a patch. The publish job applies it to a fresh clone, pushes `release/v<version>` and opens one PR labelled `release`, or updates the open one. It asks the people in `SDK_RELEASE_REVIEWERS` to review, both when it opens the PR and when it rebuilds it. A release PR already at that version and built on the current default branch is left alone, so its approvals are kept. A release PR for an older version is closed. If the default branch moves while the bump job runs, the publish job pushes nothing. When the SDK has an open release PR at that version, it skips the SDK without failing the run, and the next hourly run rebuilds the PR. When it has none, the run fails, because nothing would try again until the SDK is next due.
 5. Every hour, the land job looks at the open release PRs at the newest version. It merges them all, by squash, once every one is approved, has passing checks and is up to date with its base branch. Then it pushes a `v<version>` tag on each merge commit, and each SDK's `release.yml` publishes the package.
+
+### Changelog entries
+
+A pull request in an SDK adds its changelog entries as fragments, not by editing `CHANGELOG.md`. Each fragment is a file `changelog.d/<name>.<section>.md`, where the section is `added`, `changed`, `deprecated`, `removed`, `fixed` or `security`. It holds only the entries, in the list style the SDK's `CHANGELOG.md` uses, with no heading:
+
+```text
+changelog.d/enhanced-kyc-id-fields.added.md
+- `EnhancedKycResult` now has typed `idFields`, matching API spec v3.1271.0.
+```
+
+Pick a name no other open pull request uses, such as the branch name. Spec sync and parity ports name theirs after their branch, such as `spec-sync-rolling.added.md`, and their guard refuses a pull request that edits `CHANGELOG.md`.
+
+Many pull requests editing the top of one file conflict with each other. Worse, when a release lands while a pull request is open, git can merge the pull request's entries into the section the release just dated, without a conflict. The release train then finds nothing under Unreleased and skips the SDK. Fragments never conflict, and they can't land in a released section.
+
+The bump job folds the fragments into `## [Unreleased]` in name order, after any entries already there, under Keep a Changelog's section headings, and deletes them. The SDK's `scripts/bump-version.sh` then dates the section as before, so the release PR shows the whole changelog. It reads each fragment from git and refuses one that is a symlink, is empty, has a heading or is named some other way. A release made by hand must fold the fragments into `CHANGELOG.md` first.
 
 The train never merges a major release. It judges this against each SDK's own last release, and records it in the PR, so the rest of a major batch stays manual after one SDK is tagged. Merge each major release PR yourself once it's approved, and the next hourly run pushes its tag. The train also tags any other release PR merged in the last 14 days whose version is newer than the SDK's last tag.
 

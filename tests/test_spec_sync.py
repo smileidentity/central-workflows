@@ -715,6 +715,16 @@ class GuardTest(unittest.TestCase):
         self.assertIn(".github/workflows/ci.yml", problems[0])
         self.assertTrue(any("conflict" in p for p in problems))
 
+    def test_changelog_goes_in_fragments(self):
+        problems = s.guard_problems(["CHANGELOG.md", "changelog.d/x.notes.md", "changelog.d/spec-sync-rolling.added.md",
+                                     "changelog.d/parity-port-ruby-64.fixed.md"], "")
+        self.assertEqual(len(problems), 2)
+        self.assertIn("CHANGELOG.md: changelog entries go in changelog.d/", problems[0])
+        self.assertIn("changelog.d/x.notes.md: a changelog fragment is named", problems[1])
+        self.assertEqual(s.fragment_name("spec-sync/rolling"), "spec-sync-rolling")
+        self.assertEqual(s.fragment_name("parity-port/ruby-64"), "parity-port-ruby-64")
+        self.assertEqual(s.fragment_name("spec-sync/breaking-v3.2.0"), "spec-sync-breaking-v3.2.0")
+
     def test_clean_diff(self):
         clean = "+++ b/src/lib.rs\n+fn coverage_report() {}\n+let a = \"=======\";\n"
         self.assertEqual(s.guard_problems(["src/lib.rs"], clean), [])
@@ -1514,7 +1524,8 @@ class PrepareAndPublishTest(RepoHarness, unittest.TestCase):
         self.assertNotIn("{{", task)
         for text in ("smileidentity/smileid-sdk-go", f"{self.ctx}/spec/v3.12.0/openapi.yaml",
                      "rolling spec-sync pull request", "There is no open pull request yet.", f"{self.ctx}/fixtures",
-                     "`x-smile-token-product`", "Do not fetch, pull or clone", "copy the checkout to a temporary directory outside it with `cp -a`"):
+                     "`x-smile-token-product`", "Do not fetch, pull or clone",
+                     "`changelog.d/spec-sync-rolling.added.md`", "copy the checkout to a temporary directory outside it with `cp -a`"):
             self.assertIn(text, task)
         self.assertIn("Added phone.", (self.ctx / "summaries.md").read_text())
         lambda_text = (self.ctx / "lambda-prs.md").read_text()
@@ -2347,7 +2358,8 @@ class PortPrepareAndPublishTest(RepoHarness, unittest.TestCase):
         self.assertNotIn("{{", task)
         for text in ("# Port smileid-sdk-python#7 to smileid-sdk-go", "Reject padded user ids",
                      f"{self.ctx}/source.diff", "labelled `breaking`", "There is no open pull request yet.",
-                     "Do not fetch, pull or clone"):
+                     "Do not fetch, pull or clone", "`changelog.d/parity-port-python-7.added.md`",
+                     "never edit `CHANGELOG.md`"):
             self.assertIn(text, task)
         self.assertIn("reject padded ids", (self.ctx / "source.diff").read_text())
         self.assertIn("Secret details", (self.ctx / "source-pr.md").read_text())
