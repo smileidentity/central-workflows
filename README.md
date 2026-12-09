@@ -18,10 +18,20 @@ Shared GitHub Actions workflows for Smile Identity's public and private reposito
 Each consuming repository needs a caller in `.github/workflows/` with its own event or schedule. The caller jobs use:
 
 ```yaml
+on:
+  pull_request:
+    types: [opened, reopened]
+
+permissions:
+  pull-requests: write
+
 jobs:
   assign:
+    if: github.event.pull_request.head.repo.full_name == github.repository
     uses: smileidentity/central-workflows/.github/workflows/auto-author-assign.yml@<full commit SHA from main>
 ```
+
+Trigger the author caller on `pull_request`, not `pull_request_target`. GitHub blocks `pull_request_target` on public repositories by default, and a caller using it ends every run in `startup_failure`. A fork's `pull_request` token can't write to the pull request, and its author can't be assigned unless they're a collaborator, so the caller skips forks.
 
 ```yaml
 jobs:
@@ -33,7 +43,7 @@ The author caller needs `pull-requests: write`. The stale caller needs `issues: 
 
 An internal distribution job holds the complete caller templates and opens PRs to distribute them. It excludes this repository so it cannot replace these implementations with callers to themselves.
 
-Repository and organisation Actions policies must allow these workflows and the actions they use. The author workflow uses `pull_request_target` only for metadata operations; never add a checkout of PR code or execute code from a PR.
+Repository and organisation Actions policies must allow these workflows and the actions they use. The author workflow only reads and sets PR metadata; never add a checkout of PR code or execute code from a PR.
 
 ## Record deploy status
 
@@ -340,4 +350,4 @@ Third-party actions inside these workflows are pinned to commit SHAs too. Keep t
 
 ## Check changes
 
-Run `actionlint .github/workflows/*.yml`, `tests/deploy-status.sh` (needs `yq` and `xmllint`), `tests/merge-safety.sh` (needs `yq` and `jq`), `tests/scheduled-run-status.sh` (needs `yq` and `jq`), `python3 -m unittest discover -s tests` (the spec sync, drift check and release train tests) and `tests/spec-sync-state.sh`. The `Check workflows` workflow runs them on every PR. Before updating callers to a new commit, test it here. On a branch, change the pins in `pr-hygiene.yml` to that commit and run `Check shared PR workflows` manually from that branch with `dry-run` enabled. Author assignment uses `pull_request_target`, so it runs from `main`: merge the pin change, then open a PR to check it.
+Run `actionlint .github/workflows/*.yml`, `tests/deploy-status.sh` (needs `yq` and `xmllint`), `tests/merge-safety.sh` (needs `yq` and `jq`), `tests/scheduled-run-status.sh` (needs `yq` and `jq`), `python3 -m unittest discover -s tests` (the spec sync, drift check and release train tests) and `tests/spec-sync-state.sh`. The `Check workflows` workflow runs them on every PR. Before updating callers to a new commit, test it here. On a branch, change the pins in `pr-hygiene.yml` to that commit and run `Check shared PR workflows` manually from that branch with `dry-run` enabled. Author assignment runs on `pull_request`, from the PR's branch, so the PR that changes the pin checks it.
