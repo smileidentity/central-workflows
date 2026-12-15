@@ -1,0 +1,11 @@
+{
+  "breaking": false,
+  "lambda_prs": [
+    5345
+  ],
+  "previous_tag": "v3.1286.0",
+  "received_at": "2026-12-15 15:21 UTC",
+  "run_url": "https://github.com/smileidentity/central-workflows/actions/runs/49574728984",
+  "summary": "# API Changelog 3.0.0 vs. 3.0.0\n\n\n## API Changes\n\n### POST /v3/address\n-  added the new optional request property `device_details`\n\n\n### POST /v3/aml\n-  added the new optional request property `device_details`\n\n\n### POST /v3/aml/monitoring\n-  added the new optional request property `device_details`\n\n\n### POST /v3/aml/sync\n-  added the new optional request property `device_details`\n-  added the optional property `device_signals/device_details` to the response with the `200` status\n\n\n### POST /v3/authentication\n-  added the new optional request property `device_details`\n\n\n### POST /v3/basic_kyc\n-  added the new optional request property `device_details`\n\n\n### POST /v3/basic_kyc/sync\n-  added the new optional request property `device_details`\n-  added the optional property `device_signals/device_details` to the response with the `200` status\n\n\n### POST /v3/biometric_kyc\n-  added the new optional request property `device_details`\n\n\n### POST /v3/compare\n-  added the new optional request property `device_details`\n\n\n### POST /v3/document_verification\n-  added the new optional request property `device_details`\n\n\n### POST /v3/enhanced_document_verification\n-  added the new optional request property `device_details`\n\n\n### POST /v3/enhanced_kyc\n-  added the new optional request property `device_details`\n\n\n### POST /v3/enhanced_kyc/sync\n-  added the new optional request property `device_details`\n-  added the optional property `device_signals` to the response with the `200` status\n\n\n### POST /v3/phone\n-  added the new optional request property `device_details`\n\n\n### POST /v3/registration\n-  added the new optional request property `device_details`\n\n\n### POST /v3/residency_document_verification\n-  added the new optional request property `device_details`\n\n\n\n\n\n\n",
+  "tag": "v3.1287.0"
+}
