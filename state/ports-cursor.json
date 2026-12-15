@@ -1,11 +1,11 @@
 {
   "since": {
-    "smileid-sdk-go": "2026-12-14T06:22:20Z",
-    "smileid-sdk-java": "2026-12-14T06:22:20Z",
-    "smileid-sdk-js": "2026-12-14T06:22:20Z",
-    "smileid-sdk-php": "2026-12-14T06:22:20Z",
-    "smileid-sdk-python": "2026-12-14T06:22:20Z",
-    "smileid-sdk-ruby": "2026-12-14T06:22:20Z",
-    "smileid-sdk-rust": "2026-12-14T06:22:20Z"
+    "smileid-sdk-go": "2026-12-15T06:16:56Z",
+    "smileid-sdk-java": "2026-12-15T06:16:56Z",
+    "smileid-sdk-js": "2026-12-15T06:16:56Z",
+    "smileid-sdk-php": "2026-12-15T06:16:56Z",
+    "smileid-sdk-python": "2026-12-15T06:16:56Z",
+    "smileid-sdk-ruby": "2026-12-15T06:16:56Z",
+    "smileid-sdk-rust": "2026-12-15T06:16:56Z"
   }
 }
