@@ -1,0 +1,11 @@
+{
+  "breaking": false,
+  "lambda_prs": [
+    5372
+  ],
+  "previous_tag": "v3.1302.0",
+  "received_at": "2026-12-17 14:59 UTC",
+  "run_url": "https://github.com/smileidentity/central-workflows/actions/runs/50082332926",
+  "summary": "### New Endpoints: None\n-----------------------\n\n### Deleted Endpoints: None\n---------------------------\n\n### Modified Endpoints: 1\n-------------------------\nPOST /v3/residency_document_verification\n- Callbacks changed\n\n\n",
+  "tag": "v3.1303.0"
+}
