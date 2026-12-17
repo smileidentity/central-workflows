@@ -55,6 +55,12 @@ class ClaudePermissionTest(unittest.TestCase):
         self.assertNotIn("--dangerously-skip-permissions", SPEC_SYNC)
         self.assertNotIn("bypassPermissions", SPEC_SYNC)
 
+    def test_claude_runs_for_this_workflows_own_dispatch(self):
+        # request_conflict_refreshes dispatches with github.token, so the run's
+        # actor is github-actions[bot]. Allow only that bot, never every bot.
+        (bots,) = re.findall(r"^\s+allowed_bots: '([^']*)'$", SPEC_SYNC, re.MULTILINE)
+        self.assertEqual(bots, "github-actions")
+
     def test_claude_cannot_use_network_tools(self):
         (denied,) = re.findall(r"--disallowedTools (\S+)", SPEC_SYNC)
         self.assertLessEqual({"WebFetch", "WebSearch"}, set(denied.split(",")))

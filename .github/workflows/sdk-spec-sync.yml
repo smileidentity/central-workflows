@@ -452,6 +452,10 @@ jobs:
         with:
           use_bedrock: 'true'
           github_token: ${{ github.token }}
+          # The hourly status run starts a sync with this workflow's own token to
+          # refresh a conflicting PR, so that run's actor is github-actions[bot].
+          # Only a workflow in this repository can dispatch as that bot.
+          allowed_bots: 'github-actions'
           show_full_output: 'false'
           display_report: 'false'
           prompt: |
