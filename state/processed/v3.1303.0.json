@@ -1,0 +1,47 @@
+{
+  "breaking": false,
+  "lambda_prs": [
+    5372
+  ],
+  "previous_tag": "v3.1302.0",
+  "processed_at": "2026-12-18 01:07 UTC",
+  "processed_by": "https://github.com/smileidentity/central-workflows/actions/runs/50197808758",
+  "processed_repos": {
+    "smileid-sdk-fixtures": {
+      "at": "2026-12-18 01:07 UTC",
+      "by": "https://github.com/smileidentity/central-workflows/actions/runs/50197808758"
+    },
+    "smileid-sdk-go": {
+      "at": "2026-12-17 22:45 UTC",
+      "by": "https://github.com/smileidentity/central-workflows/actions/runs/50174188985"
+    },
+    "smileid-sdk-java": {
+      "at": "2026-12-18 01:07 UTC",
+      "by": "https://github.com/smileidentity/central-workflows/actions/runs/50197808758"
+    },
+    "smileid-sdk-js": {
+      "at": "2026-12-18 01:07 UTC",
+      "by": "https://github.com/smileidentity/central-workflows/actions/runs/50197808758"
+    },
+    "smileid-sdk-php": {
+      "at": "2026-12-18 01:07 UTC",
+      "by": "https://github.com/smileidentity/central-workflows/actions/runs/50197808758"
+    },
+    "smileid-sdk-python": {
+      "at": "2026-12-18 01:07 UTC",
+      "by": "https://github.com/smileidentity/central-workflows/actions/runs/50197808758"
+    },
+    "smileid-sdk-ruby": {
+      "at": "2026-12-18 01:07 UTC",
+      "by": "https://github.com/smileidentity/central-workflows/actions/runs/50197808758"
+    },
+    "smileid-sdk-rust": {
+      "at": "2026-12-17 22:45 UTC",
+      "by": "https://github.com/smileidentity/central-workflows/actions/runs/50174188985"
+    }
+  },
+  "received_at": "2026-12-17 14:59 UTC",
+  "run_url": "https://github.com/smileidentity/central-workflows/actions/runs/50082332926",
+  "summary": "### New Endpoints: None\n-----------------------\n\n### Deleted Endpoints: None\n---------------------------\n\n### Modified Endpoints: 1\n-------------------------\nPOST /v3/residency_document_verification\n- Callbacks changed\n\n\n",
+  "tag": "v3.1303.0"
+}
