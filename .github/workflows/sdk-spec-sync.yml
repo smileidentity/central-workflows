@@ -129,7 +129,7 @@ jobs:
       - id: open-prs-token
         if: steps.secrets.outputs.configured == 'true' && (github.event_name != 'schedule' || github.event.schedule == env.SYNC_CRON)
         continue-on-error: true
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.SPEC_SYNC_READER_CLIENT_ID }}
           private-key: ${{ secrets.SPEC_SYNC_READER_PRIVATE_KEY }}
@@ -145,7 +145,7 @@ jobs:
       - id: bot-slug
         if: steps.secrets.outputs.configured == 'true' && (github.event_name != 'schedule' || github.event.schedule == env.SYNC_CRON)
         continue-on-error: true
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.SMILE_GHA_BOT_CLIENT_ID }}
           private-key: ${{ secrets.SMILE_GHA_BOT_PRIVATE_KEY }}
@@ -230,7 +230,7 @@ jobs:
       # SPEC_SYNC_READER app, which can only read. They expire after an hour.
       # Read access to the one repository this job changes. Writing happens in the publish job.
       - id: repo-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.SPEC_SYNC_READER_CLIENT_ID }}
           private-key: ${{ secrets.SPEC_SYNC_READER_PRIVATE_KEY }}
@@ -244,7 +244,7 @@ jobs:
       # Read-only, for lambda PR descriptions and the persona cases. The job carries on without them.
       - id: lambda-token
         continue-on-error: true
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.SPEC_SYNC_READER_CLIENT_ID }}
           private-key: ${{ secrets.SPEC_SYNC_READER_PRIVATE_KEY }}
@@ -256,7 +256,7 @@ jobs:
       # Read-only, for a port: the source PR's description and diff, and its SDK as merged.
       - id: source-token
         if: matrix.kind == 'port'
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.SPEC_SYNC_READER_CLIENT_ID }}
           private-key: ${{ secrets.SPEC_SYNC_READER_PRIVATE_KEY }}
@@ -269,7 +269,7 @@ jobs:
       - id: fixtures-token
         if: matrix.repo != 'smileid-sdk-fixtures'
         continue-on-error: true
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.SPEC_SYNC_READER_CLIENT_ID }}
           private-key: ${{ secrets.SPEC_SYNC_READER_PRIVATE_KEY }}
@@ -336,7 +336,7 @@ jobs:
           # Bump this, golangci-lint below and smileid-sdk-go's test.yml lint job together.
           go-version: '1.27.x'
       - if: matrix.repo == 'smileid-sdk-go'
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
           # Install only; Claude runs it. Keep in step with smileid-sdk-go's test.yml.
           version: v2.14.0
@@ -357,7 +357,7 @@ jobs:
         with:
           node-version-file: .nvmrc
       - if: matrix.repo == 'smileid-sdk-php'
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
         with:
           # smileid-sdk-php's api-compat check (roave/backward-compatibility-check) needs PHP 8.4.
           php-version: '8.4'
@@ -433,7 +433,7 @@ jobs:
       # Claude runs on Smile ID's Bedrock account. The role trusts only this
       # repository's main branch and can only invoke the Claude models.
       - name: Get Bedrock credentials
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ vars.SPEC_SYNC_BEDROCK_ROLE_ARN }}
           aws-region: ${{ vars.SPEC_SYNC_BEDROCK_REGION }}
@@ -575,7 +575,7 @@ jobs:
           persist-credentials: false
 
       - id: write-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.SMILE_GHA_BOT_CLIENT_ID }}
           private-key: ${{ secrets.SMILE_GHA_BOT_PRIVATE_KEY }}
@@ -712,7 +712,7 @@ jobs:
       actions: write
     steps:
       - id: app-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.SMILE_GHA_BOT_CLIENT_ID }}
           private-key: ${{ secrets.SMILE_GHA_BOT_PRIVATE_KEY }}
