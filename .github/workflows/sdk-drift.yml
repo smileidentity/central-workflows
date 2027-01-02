@@ -48,8 +48,9 @@ jobs:
           persist-credentials: false
 
       # Only api-reference releases with an SDK change count, and spec sync
-      # records those on the spec-sync-state branch. The clone is tried 3
-      # times, like every other read here. Without the branch the script
+      # records those on the spec-sync-state branch. This repository is public,
+      # so the clone needs no token, as in sdk-spec-sync.yml. The clone is tried
+      # 3 times, like every other read here. Without the branch the script
       # reports that it couldn't read the records and fails.
       - name: Compare the SDKs
         env:
