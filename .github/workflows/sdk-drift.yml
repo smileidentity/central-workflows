@@ -3,8 +3,9 @@ name: SDK drift check
 # Once a night, check that the seven V3 SDKs are level with each other and with
 # the API spec. It reads each SDK's spec-coverage.json from its default branch
 # and fails when an SDK's spec_tag has been behind the newest api-reference
-# release for more than the grace period, or when an operation or response
-# header is supported in some SDKs but not others. scripts/spec_sync/sdk_drift.py
+# release with an SDK change, as spec sync recorded it, for more than the grace
+# period, or when an operation or response header is supported in some SDKs but
+# not others. scripts/spec_sync/sdk_drift.py
 # has the rules. A failed run opens a red-lane:sdk-drift issue and posts to
 # Slack; the next passing run closes it.
 #
@@ -46,12 +47,27 @@ jobs:
         with:
           persist-credentials: false
 
+      # Only api-reference releases with an SDK change count, and spec sync
+      # records those on the spec-sync-state branch. This repository is public,
+      # so the clone needs no token, as in sdk-spec-sync.yml. The clone is tried
+      # 3 times, like every other read here. Without the branch the script
+      # reports that it couldn't read the records and fails.
       - name: Compare the SDKs
         env:
           READ_TOKEN: ${{ steps.read-token.outputs.token }}
           # api-reference is public, so this run's own token can read its release dates.
           API_TOKEN: ${{ github.token }}
-        run: python3 scripts/spec_sync/sdk_drift.py --summary "$GITHUB_STEP_SUMMARY"
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+        run: |
+          state="$RUNNER_TEMP/state"
+          for delay in 2 5 0; do
+            rm -rf "$state"
+            git clone --quiet --depth 1 --branch spec-sync-state "$REPO_URL" "$state" && break
+            rm -rf "$state"
+            echo "::warning::Could not clone the spec-sync-state branch."
+            sleep "$delay"
+          done
+          python3 scripts/spec_sync/sdk_drift.py --state-dir "$state" --summary "$GITHUB_STEP_SUMMARY"
 
   # Opens an issue labelled red-lane:sdk-drift while the check fails, and closes
   # it when it passes. See "Report scheduled run status" in the README.

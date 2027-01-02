@@ -224,11 +224,15 @@ Each SDK's own checks compare its `spec-coverage.json` with the spec at its own 
 
 `sdk-drift.yml` runs at 02:17 UTC each night, and can be run by hand. It reads all seven files from each SDK's default branch, with a read-only `SPEC_SYNC_READER` token for the seven SDKs, and the spec at each file's `spec_tag`. It fails when:
 
-- an SDK's `spec_tag` has been behind the newest api-reference release tag for more than 7 days
+- an SDK's `spec_tag` has been behind the newest api-reference release with an SDK change for more than 7 days
 - an operation is supported in some SDKs but unsupported or missing in others
 - a response header is exposed in some SDKs but not in others
 
-The clock for the first check starts when the first release after the SDK's own `spec_tag` came out, not the newest one. A release's date is the date of the api-reference commit its tag points to. Otherwise a new release every few days would restart it and an SDK could stay behind for ever. The grace period is 7 days because spec sync opens its PRs the morning after a release and the SDKs merge them as one batch once all seven are approved. `v3.1242.0` took 4 days 16 hours to reach every SDK, over a weekend. While an SDK is within the grace period, the run summary says how long it has left, and the run passes.
+api-reference gets a release for any change to the public spec, including descriptions and examples. Lambda tells spec sync only about releases that change the SDK spec, and spec sync records each one on the `spec-sync-state` branch. Lambda also tags api-reference with `sdk-notified/<tag>` once it has sent the change or found nothing to send. So the first check counts a release when a record maps to it, the same way spec sync maps records when it opens its PRs, or when it has no `sdk-notified` tag, because then lambda never confirmed whether it had an SDK change. A release with the tag and no record changed only descriptions, so an SDK on an older release isn't behind: spec sync would open no PR for it. If the `spec-sync-state` branch or its records can't be read, the run fails.
+
+One case isn't caught: lambda sends the change, but `sdk-spec-sync-record.yml` fails to record it. That run fails on its own, so look at it when it does.
+
+The clock for the first check starts when the first such release after the SDK's own `spec_tag` came out, not the newest one. A release's date is the date of the api-reference commit its tag points to. Otherwise a new release every few days would restart it and an SDK could stay behind for ever. The grace period is 7 days because spec sync opens its PRs the morning after a release and the SDKs merge them as one batch once all seven are approved. `v3.1242.0` took 4 days 16 hours to reach every SDK, over a weekend. While an SDK is within the grace period, the run summary says how long it has left, and the run passes.
 
 Operations and headers are compared only between SDKs whose spec, at their own `spec_tag`, has them. So an SDK that hasn't synced a new release yet is left to the first check, and isn't reported for every operation the release added. A header is compared only between SDKs that support its operation. An operation or header that no SDK supports isn't drift. One that some SDKs support and others mark `"backfill": false` is: the check fails until the SDKs agree.
 
@@ -242,7 +246,7 @@ To fix drift, merge the SDK's open spec-sync PR, or run `SDK spec sync` by hand 
 
 A failed run opens an issue labelled `red-lane:sdk-drift` and `team:sdk` through the scheduled run status workflow, and posts to Slack through `SDK_ALERTS_SLACK_WEBHOOK_URL`. Each further failed run comments on the issue, and the next passing run closes it. If the `SPEC_SYNC_READER` secrets aren't set, the run fails rather than passing without checking.
 
-To try a change locally, run `READ_TOKEN=$(gh auth token) API_TOKEN=$(gh auth token) python3 scripts/spec_sync/sdk_drift.py`. It needs `yq` to read the spec.
+To try a change locally, put a copy of the `spec-sync-state` branch in a folder, such as with `git clone --depth 1 --branch spec-sync-state https://github.com/smileidentity/central-workflows.git /tmp/state`, then run `READ_TOKEN=$(gh auth token) API_TOKEN=$(gh auth token) python3 scripts/spec_sync/sdk_drift.py --state-dir /tmp/state`. It needs `yq` to read the spec.
 
 ## Keep the SDK fixtures in step with sandbox
 
