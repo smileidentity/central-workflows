@@ -6,8 +6,8 @@ spec_tag. Nothing there notices an SDK whose file is correct but old, or one
 SDK marking an operation unsupported while the other six support it. This
 check reads all seven files from each SDK's default branch and fails when:
 
-- an SDK's spec_tag has been behind the newest api-reference release tag for
-  longer than the grace period
+- an SDK's spec_tag has been behind the newest api-reference release with an
+  SDK change for longer than the grace period
 - an operation is supported in some SDKs but unsupported or missing in others
 - a response header is exposed in some SDKs but not in others
 
@@ -15,8 +15,17 @@ Operations and headers are compared only between SDKs whose spec, at their
 own spec_tag, has them. An SDK that hasn't synced a new operation yet is
 caught by the spec_tag check once the grace period ends, not straight away.
 
+api-reference gets a release for any change to the public spec, descriptions
+and examples included. Lambda tells spec sync only about releases that change
+the SDK spec, and spec sync records each one on the spec-sync-state branch. So
+only the api-reference releases those records map to count: an SDK on an older
+release that differs only in descriptions is not behind, and spec sync would
+open no PR for it.
+
 Usage:
-  sdk_drift.py [--grace-days 7] [--summary FILE]
+  sdk_drift.py --state-dir DIR [--grace-days 7] [--summary FILE]
+
+DIR is a checkout of the spec-sync-state branch.
 
 Reads the SDK files with the token in READ_TOKEN, and api-reference, which is
 public, with the token in API_TOKEN. Each read is tried 3 times. Writes the
@@ -90,6 +99,86 @@ def release_tags(tags):
     return sorted({t for t in tags if TAG_RE.match(t)}, key=tag_key)
 
 
+def mapped_release(record, releases):
+    """The api-reference release a spec sync record syncs the SDKs to, or None if it syncs them to nothing new.
+
+    A record is one lambda release that changed the SDK spec. It maps to the
+    newest api-reference release at or before it, as spec sync maps it when it
+    opens its PRs (spec_sync.api_tag_for). Like spec_sync.map_units, a record
+    that maps to the same release as its previous_tag syncs nothing new, nor
+    does one with no release at or before it. In practice lambda creates the
+    api-reference tag before it sends the record, so a record normally maps to
+    its own tag.
+    """
+    try:
+        tag = spec_sync.api_tag_for(record["tag"], releases)
+    except SpecSyncError:
+        return None
+    previous = record.get("previous_tag")
+    if previous and any(tag_key(t) <= tag_key(previous) for t in releases):
+        if spec_sync.api_tag_for(previous, releases) == tag:
+            return None
+    return tag
+
+
+def parse_received(text):
+    """A record's received_at, such as "2026-12-17 14:59 UTC", or None if it isn't in that form."""
+    try:
+        return dt.datetime.strptime(str(text), "%Y-%m-%d %H:%M UTC").replace(tzinfo=dt.UTC)
+    except ValueError:
+        return None
+
+
+def sdk_releases(releases, records):
+    """{release: when spec sync first recorded an SDK change that maps to it, or None} for the api-reference releases that carry one.
+
+    Iterating the result gives the releases oldest first, as release_tags does.
+    """
+    found = {}
+    for record in records:
+        tag = mapped_release(record, releases)
+        if tag is None:
+            continue
+        received = parse_received(record.get("received_at"))
+        found.setdefault(tag, None)
+        if received and (found[tag] is None or received < found[tag]):
+            found[tag] = received
+    return {t: found[t] for t in sorted(found, key=tag_key)}
+
+
+def behind_since(commit_date, recorded):
+    """When an SDK started to be behind a release: its commit date, or, if later, when spec sync recorded its SDK change.
+
+    A release only counts once a record maps to it, so the clock can't start
+    before that.
+    """
+    if commit_date is None:
+        return None
+    return max(commit_date, recorded) if recorded else commit_date
+
+
+def load_state(state_dir):
+    """spec sync's pending and processed records, from a checkout of the spec-sync-state branch.
+
+    Raises SpecSyncError when there are none or one can't be read, so the check
+    fails rather than calling every SDK level.
+    """
+    if not (Path(state_dir) / "state").is_dir():
+        raise SpecSyncError(f"{state_dir} has no state folder, so the spec-sync-state branch couldn't be read")
+    try:
+        records = spec_sync.load_records(state_dir, "pending") + spec_sync.load_records(state_dir, "processed")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise SpecSyncError(f"a spec sync record couldn't be read: {str(e)[:200]}") from e
+    if not records:
+        raise SpecSyncError("the spec-sync-state branch has no pending or processed records")
+    for record in records:
+        previous = record.get("previous_tag")
+        if previous is not None and not (isinstance(previous, str) and TAG_RE.match(previous)):
+            raise SpecSyncError(f"a spec sync record couldn't be read: {record['tag']} has a previous_tag that "
+                                "is not a release tag")
+    return records
+
+
 def first_releases_after(manifests, releases):
     """{repo: the first release after its spec_tag} for each SDK behind the newest release.
 
@@ -106,9 +195,9 @@ def first_releases_after(manifests, releases):
 
 
 def tag_lag(manifests, releases, tag_dates, now, grace_days=GRACE_DAYS):
-    """Each SDK's spec_tag against the newest api-reference release tag.
+    """Each SDK's spec_tag against the newest api-reference release with an SDK change.
 
-    releases is the sorted list from release_tags. An SDK counts as behind
+    releases is the sorted list from sdk_releases. An SDK counts as behind
     since the first release after its own, not the newest one. Otherwise a new
     release every few days would restart the clock and an SDK could stay behind
     for ever. An SDK with no file or no valid spec_tag is left to check_files.
@@ -118,7 +207,7 @@ def tag_lag(manifests, releases, tag_dates, now, grace_days=GRACE_DAYS):
     """
     newest = latest_tag(releases)
     if newest is None:
-        return ["Could not find any api-reference release tags."], []
+        return ["Could not find any api-reference release with an SDK change."], []
     problems, notes = [], []
     for repo, first_after in first_releases_after(manifests, releases).items():
         tag = manifests[repo]["spec_tag"]
@@ -128,8 +217,8 @@ def tag_lag(manifests, releases, tag_dates, now, grace_days=GRACE_DAYS):
                             f"`{first_after}` couldn't be read, so how long it has been behind is unknown.")
             continue
         days = (now - since).total_seconds() / 86400
-        text = (f"{short(repo)} is on `{tag}`, behind `{newest}`. It has been behind since `{first_after}` "
-                f"was released {days:.1f} days ago")
+        text = (f"{short(repo)} is on `{tag}`, behind `{newest}`. It has been behind `{first_after}` "
+                f"for {days:.1f} days")
         if days > grace_days:
             problems.append(f"{text}, more than the {grace_days}-day grace period. Merge its spec-sync PR, "
                             "or run `SDK spec sync` by hand if it has none.")
@@ -199,13 +288,15 @@ def parity_drift(manifests, specs):
     return rows
 
 
-def report(file_problems, lag_problems, lag_notes, rows, manifests, newest, grace_days=GRACE_DAYS):
+def report(file_problems, lag_problems, lag_notes, rows, manifests, newest, grace_days=GRACE_DAYS, newest_any=None):
     """The job summary, in Markdown, and whether the check failed."""
     failed = bool(file_problems or lag_problems or rows)
     lines = ["## SDK drift", ""]
     lines.append("The check failed. The sections below say what is wrong." if failed
                  else "No drift. Every SDK is level with the others and with the spec.")
-    lines += ["", f"Newest api-reference release: `{newest or 'unknown'}`. Grace period: {grace_days} days.", "",
+    any_text = f" The newest of any kind is `{newest_any}`." if newest_any and newest_any != newest else ""
+    lines += ["", f"Newest api-reference release with an SDK change: `{newest or 'unknown'}`.{any_text} "
+              f"Grace period: {grace_days} days.", "",
               "| SDK | spec_tag |", "|---|---|"]
     for repo in SDK_REPOS:
         tag = (manifests.get(repo) or {}).get("spec_tag")
@@ -264,6 +355,7 @@ def main(argv=None, now=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--grace-days", type=int, default=GRACE_DAYS)
     p.add_argument("--summary", help="append the report to this file, such as $GITHUB_STEP_SUMMARY")
+    p.add_argument("--state-dir", required=True, help="a checkout of the spec-sync-state branch")
     args = p.parse_args(argv)
     now = now or dt.datetime.now(dt.UTC)
 
@@ -275,21 +367,30 @@ def main(argv=None, now=None):
     file_problems = check_files(manifests, specs)
 
     try:
-        releases = release_tags(retry(api_tags))
+        all_releases = release_tags(retry(api_tags))
     except SpecSyncError as e:
-        releases = None
+        all_releases = None
         file_problems.append(f"Could not list the api-reference tags: {str(e)[:200]}")
+    try:
+        records = load_state(args.state_dir)
+    except SpecSyncError as e:
+        records = None
+        file_problems.append(f"Could not read spec sync's records: {e}")
+    recorded = sdk_releases(all_releases, records) if all_releases is not None and records is not None else None
+    releases = list(recorded) if recorded is not None else None
 
     lag_problems, lag_notes = [], []
-    if releases is not None:
+    if releases == []:
+        lag_notes = ["No recorded SDK change maps to an api-reference release yet, so no SDK can be behind."]
+    elif releases is not None:
         api_token = os.environ.get("API_TOKEN", "")
         needed = set(first_releases_after(manifests, releases).values())
         dates = {t: retry(lambda t=t: tag_date(t, api_token)) for t in sorted(needed, key=tag_key)}
-        lag_problems, lag_notes = tag_lag(manifests, releases, {t: d for t, d in dates.items() if d}, now,
-                                          args.grace_days)
+        since = {t: behind_since(d, recorded[t]) for t, d in dates.items() if d}
+        lag_problems, lag_notes = tag_lag(manifests, releases, since, now, args.grace_days)
 
     text, failed = report(file_problems, lag_problems, lag_notes, parity_drift(manifests, specs),
-                          manifests, latest_tag(releases or []), args.grace_days)
+                          manifests, latest_tag(releases or []), args.grace_days, latest_tag(all_releases or []))
     print(text, end="")
     if args.summary:
         with Path(args.summary).open("a") as f:
